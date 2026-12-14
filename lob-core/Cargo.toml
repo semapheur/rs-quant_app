@@ -1,0 +1,15 @@
+[package]
+name = "lob-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rustc-hash = "2.1.4"
+
+#[dev-dependencies]
+#proptest = "1"
+#criterion = "0.5"
+#
+#[[bench]]
+#name = "book"
+#harness = false   # needed for criterion; the file goes in lob-core/benches/book.rs

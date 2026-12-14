@@ -1,0 +1,22 @@
+[package]
+name = "server"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+lob-core  = { path = "../lob-core" }
+lob-sim   = { path = "../lob-sim" }
+lob-proto = { path = "../lob-proto" }
+
+actix-web = "4.23.1"
+actix-ws = "0.4.1"
+tokio = { version = "1.54.2", features = ["sync", "macros"] }
+futures-util = "0.3.34"
+bytes = "1.12.2"
+crossbeam-channel = "0.5.17"
+postcard = { version = "1.2.0", features = ["alloc"] }
+parking_lot = "0.13.0"
+actix-cors = "0.7.2"
+
+# only needed to serve the built UI from Actix
+# actix-files = "0.6"

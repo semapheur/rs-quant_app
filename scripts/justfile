@@ -1,0 +1,14 @@
+dev-server:
+  cargo watch -x 'run --release -p server'
+
+dev-ui:
+  dx serve -p ui --platform web
+
+check:
+  cargo check --workspace --exclude ui
+  cargo check -p ui --target wasm32-unknown-unknown
+
+build:
+  RUSTFLAGS="-C target-cpu=native" cargo build --release -p server
+  cd ui && dx build --release
+  rm -rf public && cp -r target/dx/ui/release/web/public public

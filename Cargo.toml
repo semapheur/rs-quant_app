@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = ["lob-core", "lob-proto", "lob-sim", "server", "ui"]
+# plain `cargo build/run` skips the wasm crate
+default-members = ["lob-core", "lob-proto", "lob-sim", "server"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1

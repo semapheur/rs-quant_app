@@ -1,0 +1,8 @@
+[package]
+name = "lob-sim"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+lob-core = {path = "../lob-core"}
+rand = "0.10.5"
