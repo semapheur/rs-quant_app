@@ -40,18 +40,25 @@ pub struct Renderer {
   bind_group: wgpu::BindGroup,
   inst_buf: wgpu::Buffer,
   inst_cap: usize,
+  transparent: bool,
 }
 
-fn physical_size(canvas: &web_sys::HtmlCanvasElement) -> (u32, u32) {
-  let dpr = web_sys::window().map_or(1.0, |w| w.device_pixel_ratio());
-  let w = (canvas.client_width() as f64 * dpr).round() as u32;
-  let h = (canvas.client_height() as f64 * dpr).round() as u32;
-  (w.max(1), h.max(1))
+pub fn device_pixel_ratio() -> f64 {
+  web_sys::window().map_or(1.0, |w| w.device_pixel_ratio())
+}
+
+/// Backing-store size, in device pixels, that exactly covers the element on screen.
+pub fn device_size(el: &web_sys::HtmlCanvasElement) -> (u32, u32) {
+  let dpr = device_pixel_ratio();
+  let rect = el.get_bounding_client_rect();
+  let width = (rect.right() * dpr).round() - (rect.left() * dpr).round();
+  let height = (rect.bottom() * dpr).round() - (rect.top() * dpr).round();
+  ((width as u32).max(1), (height as u32).max(1))
 }
 
 impl Renderer {
   pub async fn new(canvas: web_sys::HtmlCanvasElement) -> Result<Self, String> {
-    let (w, h) = physical_size(&canvas);
+    let (w, h) = device_size(&canvas);
     canvas.set_width(w);
     canvas.set_height(h);
     let canvas_handle = canvas.clone();
@@ -79,6 +86,16 @@ impl Renderer {
       .map_err(|e| e.to_string())?;
 
     let capabilities = surface.get_capabilities(&adapter);
+    web_sys::console::log_1(&format!("alpha modesa: {:?}", capabilities.alpha_modes).into());
+    let transparent = capabilities
+      .alpha_modes
+      .contains(&wgpu::CompositeAlphaMode::PreMultiplied);
+    let alpha_mode = if transparent {
+      wgpu::CompositeAlphaMode::PreMultiplied
+    } else {
+      capabilities.alpha_modes[0]
+    };
+
     // non-sRGB so the hex colours below show up as written
     let format = capabilities
       .formats
@@ -96,6 +113,7 @@ impl Renderer {
       .ok_or_else(|| "surface is not supported by this adapter".to_string())?;
     config.format = format;
     config.present_mode = wgpu::PresentMode::Fifo;
+    config.alpha_mode = alpha_mode;
     surface.configure(&device, &config);
 
     let shader = device.create_shader_module(wgpu::include_wgsl!("candles.wgsl"));
@@ -175,6 +193,7 @@ impl Renderer {
       bind_group,
       inst_buf,
       inst_cap,
+      transparent,
     })
   }
 
@@ -189,11 +208,16 @@ impl Renderer {
 
   /// CSS-pixel width of the canvas (for converting mouse positions to fractions).
   pub fn css_width(&self) -> f64 {
-    self.canvas.client_width() as f64
+    self.canvas.get_bounding_client_rect().width() as f64
+  }
+
+  /// Plot size in device pixels
+  pub fn size_px(&self) -> (u32, u32) {
+    (self.config.width, self.config.height)
   }
 
   pub fn fit_to_canvas(&mut self) {
-    let (w, h) = physical_size(&self.canvas);
+    let (w, h) = device_size(&self.canvas);
     if w != self.config.width || h != self.config.height {
       self.canvas.set_width(w);
       self.canvas.set_height(h);
@@ -227,7 +251,7 @@ impl Renderer {
       y_range: [v.y_min as f32, v.y_max as f32],
       px: [self.config.width as f32, self.config.height as f32],
       body_frac: 0.8,
-      wick_px: 1.0,
+      wick_px: device_pixel_ratio().round().max(1.0) as f32,
       up: [0.18, 0.80, 0.44, 1.0],
       down: [0.91, 0.30, 0.24, 1.0],
     };
@@ -246,6 +270,17 @@ impl Renderer {
     let view = frame.texture.create_view(&Default::default());
     let mut encoder = self.device.create_command_encoder(&Default::default());
     {
+      let clear = if self.transparent {
+        wgpu::Color::TRANSPARENT
+      } else {
+        wgpu::Color {
+          r: 0.07,
+          g: 0.08,
+          b: 0.10,
+          a: 1.0,
+        }
+      };
+
       let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: None,
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -253,12 +288,7 @@ impl Renderer {
           depth_slice: None,
           resolve_target: None,
           ops: wgpu::Operations {
-            load: wgpu::LoadOp::Clear(wgpu::Color {
-              r: 0.07,
-              g: 0.08,
-              b: 0.10,
-              a: 1.0,
-            }),
+            load: wgpu::LoadOp::Clear(clear),
             store: wgpu::StoreOp::Store,
           },
         })],

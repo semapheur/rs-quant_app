@@ -1,6 +1,8 @@
+mod axes;
 mod candle_chart_control;
 mod components;
 mod renderer;
+mod resize;
 
 use dioxus::prelude::*;
 use futures::StreamExt;
@@ -42,7 +44,6 @@ fn main() {
 fn App() -> Element {
   let mut snap = use_signal(Snapshot::default);
   let chart: ChartCell = use_context_provider(|| ChartCell::default());
-  let mut axis_tick = use_context_provider(|| Signal::new(0u32));
 
   use_future(move || {
     let chart = chart.clone();
@@ -78,9 +79,6 @@ fn App() -> Element {
         if let Some(c) = chart.borrow_mut().as_mut() {
           c.apply_updates(&s.candles);
         }
-        if s.seq % 6 == 0 {
-          *axis_tick.write() += 1; // DOM axis labels at ~10 Hz, not 60
-        }
         snap.set(s)
       }
     }
@@ -88,10 +86,9 @@ fn App() -> Element {
 
   rsx! {
     document::Stylesheet{href: MAIN_CSS}
-    div {style: "display:grid;grid-template-columns:2fr 1fr;gap:12px;",
+    div {style: "display:grid;grid-template-columns:2fr 1fr;gap:var(--size-md);height:100%",
       div {
         CandleChart {}
-        DepthChart {snap}
       }
       Stats {snap}
      }

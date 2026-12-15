@@ -1,15 +1,12 @@
 use lob_proto::{aggregate, upsert, Candle};
 use std::{cell::RefCell, rc::Rc};
 
+use crate::axes::Axes;
 use crate::renderer::{Instance, Renderer, View};
+use crate::resize::ResizeHandle;
 
 /// Shared between the Dioxus component and the WebSocket loop. `None` until wgpu has initialised.
 pub type ChartCell = Rc<RefCell<Option<ChartControl>>>;
-
-pub struct AxisLabel {
-  pub pct: f64, // 0..100 along the axis
-  pub text: String,
-}
 
 pub async fn fetch_history() -> Option<Vec<Candle>> {
   let url = format!("{}/candles", crate::http_base());
@@ -18,37 +15,10 @@ pub async fn fetch_history() -> Option<Vec<Candle>> {
   postcard::from_bytes(&bytes).ok()
 }
 
-pub fn nice_ticks(lo: f64, hi: f64, target: usize) -> (Vec<f64>, f64) {
-  if !(hi > lo) {
-    return (vec![], 1.0);
-  }
-
-  let raw = ((hi - lo) / target as f64).max(1e-9);
-  let mag = 10f64.powf(raw.log10().floor());
-  let step = [1.0, 2.0, 5.0, 10.0]
-    .iter()
-    .map(|m| m * mag)
-    .find(|s| *s >= raw)
-    .unwrap();
-  let mut t = (lo / step).ceil() * step;
-  let mut v = Vec::new();
-  while t <= hi && v.len() < 64 {
-    v.push(t);
-    t += step;
-  }
-  (v, step)
-}
-
-fn decimals(step: f64) -> usize {
-  if step >= 1.0 {
-    0
-  } else {
-    (-step.log10()).ceil() as usize
-  }
-}
-
 pub struct ChartControl {
-  pub renderer: Renderer,
+  renderer: Renderer,
+  axes: Axes,
+  _resize: Option<ResizeHandle>,
   base: Vec<Candle>,
   shown: Vec<Candle>,  // aggregated at interval_us
   inst: Vec<Instance>, // CPU mirror of the GPU buffer
@@ -59,9 +29,11 @@ pub struct ChartControl {
 }
 
 impl ChartControl {
-  pub fn new(renderer: Renderer) -> Self {
+  pub fn new(renderer: Renderer, axes: Axes) -> Self {
     Self {
       renderer,
+      axes,
+      _resize: None,
       base: vec![],
       shown: vec![],
       inst: vec![],
@@ -77,8 +49,20 @@ impl ChartControl {
     }
   }
 
+  /// Keeps the ResizeObserver alive as long as the chart.
+  pub fn keep_alive(&mut self, h: ResizeHandle) {
+    self._resize = Some(h);
+  }
+
   pub fn css_width(&self) -> f64 {
     self.renderer.css_width()
+  }
+
+  /// Called by the ResizeObserver: resync both backing stores, then repaint.
+  pub fn resize(&mut self) {
+    self.renderer.fit_to_canvas();
+    self.axes.fit();
+    self.redraw();
   }
 
   fn instance(c: &Candle, iv: u64, origin: u64) -> Instance {
@@ -205,32 +189,11 @@ impl ChartControl {
       self.view.y_max = mx as f64 + pad;
     }
     self.renderer.render(&self.view, lo..hi);
-  }
-
-  /// (price labels, time labels) for the DOM overlay.
-  pub fn axis_labels(&self) -> (Vec<AxisLabel>, Vec<AxisLabel>) {
-    let v = &self.view;
-    let (ys, ystep) = nice_ticks(v.y_min, v.y_max, 6);
-    let yd = decimals(ystep);
-    let price = ys
-      .iter()
-      .map(|&p| AxisLabel {
-        pct: (p - v.y_min) / (v.y_max - v.y_min) * 100.0,
-        text: format!("{p:.yd$}"),
-      })
-      .collect();
-
-    let to_s = |x: f64| (x + self.origin as f64) * self.interval_us as f64 / 1e6;
-    let (t0, t1) = (to_s(v.x_min), to_s(v.x_max));
-    let (ts, tstep) = nice_ticks(t0, t1, 6);
-    let td = decimals(tstep);
-    let time = ts
-      .iter()
-      .map(|&t| AxisLabel {
-        pct: (t - t0) / (t1 - t0) * 100.0,
-        text: format!("{t:.td$}s"),
-      })
-      .collect();
-    (price, time)
+    self.axes.draw(
+      &self.view,
+      self.renderer.size_px(),
+      self.interval_us,
+      self.origin,
+    );
   }
 }
