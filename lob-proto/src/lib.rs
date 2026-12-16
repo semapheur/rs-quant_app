@@ -1,3 +1,5 @@
+pub mod stats;
+
 use serde::{Deserialize, Serialize};
 
 pub const BASE_US: u64 = 100_000; // base resolution: 100ms of sim time

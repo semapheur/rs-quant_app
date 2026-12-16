@@ -14,6 +14,8 @@ use candle_chart_control::{fetch_history, ChartCell};
 use components::candle_chart::CandleChart;
 use components::lob_control_panel::ControlPanel;
 
+use crate::components::stylized_facts::StylizedFacts;
+
 static MAIN_CSS: Asset = asset!("./assets/main.css");
 
 pub fn http_base() -> String {
@@ -112,7 +114,7 @@ fn App() -> Element {
       }
       div { style: "display:flex;flex-direction:column;gap:var(--size-md);",
         ControlPanel { snap }
-        Stats { snap }
+        StylizedFacts { snap }
       }
     }
   }
