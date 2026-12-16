@@ -10,11 +10,65 @@ pub struct TradeMsg {
   pub buyer_initiated: bool,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+pub struct SimParams {
+  pub limit: f64,
+  pub market: f64,
+  pub cancel: f64,
+  pub offset_scale: f64,
+  pub market_size: u32,
+  pub limit_size: u32,
+  pub size_alpha: f64,
+  pub size_cap: u32,
+  pub flow_persist: f64,
+  pub vol_kappa: f64,
+  pub vol_sigma: f64,
+  pub fund_sigma: f64,
+  pub fund_weight: f64,
+  pub offset_alpha: f64,
+  pub tod_amp: f64,
+  pub tod_period_s: f64,
+  pub vol_liq: f64,
+  pub jump_rate: f64,
+  pub jump_scale: f64,
+  pub jump_kick: f64,
+}
+
+impl Default for SimParams {
+  fn default() -> Self {
+    Self {
+      limit: 200.0,
+      market: 40.0,
+      cancel: 0.5,
+      offset_scale: 6.0,
+      market_size: 5,
+      limit_size: 10,
+      size_alpha: 2.2,
+      size_cap: 200,
+      flow_persist: 0.6,
+      vol_kappa: 0.01,
+      vol_sigma: 0.12,
+      fund_sigma: 0.5,
+      fund_weight: 0.3,
+      offset_alpha: 2.5,
+      tod_amp: 0.3,
+      tod_period_s: 3600.0,
+      vol_liq: 0.8,
+      jump_rate: 0.02, // about one news event per 50 sim-seconds
+      jump_scale: 3.0,
+      jump_kick: 0.5,
+    }
+  }
+}
+
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
 pub struct Snapshot {
   pub seq: u64,
   pub epoch: u32, // bumps on Reset so clients drop stale candles
   pub sim_time_s: f64,
+  pub params: SimParams,
+  pub speed: f64,
+  pub paused: bool,
   pub bids: Vec<(u32, u64)>,
   pub asks: Vec<(u32, u64)>,
   pub trades: Vec<TradeMsg>,
@@ -25,11 +79,7 @@ pub struct Snapshot {
 pub enum Control {
   Pause(bool),
   SetSpeed(f64),
-  SetParams {
-    limit: f64,
-    market: f64,
-    cancel: f64,
-  },
+  SetParams(SimParams),
   Reset(u64),
 }
 

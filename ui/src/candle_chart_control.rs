@@ -1,7 +1,7 @@
 use lob_proto::{aggregate, upsert, Candle};
 use std::{cell::RefCell, rc::Rc};
 
-use crate::axes::Axes;
+use crate::axes::{Depth, Extras};
 use crate::renderer::{Instance, Renderer, View};
 use crate::resize::ResizeHandle;
 
@@ -17,22 +17,26 @@ pub async fn fetch_history() -> Option<Vec<Candle>> {
 
 pub struct ChartControl {
   renderer: Renderer,
-  axes: Axes,
   _resize: Option<ResizeHandle>,
   base: Vec<Candle>,
   shown: Vec<Candle>,  // aggregated at interval_us
   inst: Vec<Instance>, // CPU mirror of the GPU buffer
   pub interval_us: u64,
-  origin: u64, // slot index that map to x = 0
+  origin: u64, // slot index that maps to x = 0
   pub view: View,
-  pub follow: bool, // keep the newest candle in view
+  vols: Vec<f32>, // parallel to `inst`
+  depth: Option<Depth>,
+  cursor: Option<(f64, f64)>, // CSS px relative to the canvas
+  pub follow: bool,           // keep the newest candle in view
+  pub show_volume: bool,
+  pub show_depth: bool,
+  pub show_tooltip: bool,
 }
 
 impl ChartControl {
-  pub fn new(renderer: Renderer, axes: Axes) -> Self {
+  pub fn new(renderer: Renderer) -> Self {
     Self {
       renderer,
-      axes,
       _resize: None,
       base: vec![],
       shown: vec![],
@@ -45,7 +49,13 @@ impl ChartControl {
         y_min: 0.0,
         y_max: 1.0,
       },
+      vols: vec![],
+      depth: None,
+      cursor: None,
       follow: true,
+      show_volume: true,
+      show_depth: true,
+      show_tooltip: true,
     }
   }
 
@@ -54,14 +64,14 @@ impl ChartControl {
     self._resize = Some(h);
   }
 
+  /// CSS width of the plot area (canvas minus the right gutter).
   pub fn css_width(&self) -> f64 {
     self.renderer.css_width()
   }
 
-  /// Called by the ResizeObserver: resync both backing stores, then repaint.
+  /// Called by the ResizeObserver: resync the canvas backing store, then repaint.
   pub fn resize(&mut self) {
     self.renderer.fit_to_canvas();
-    self.axes.fit();
     self.redraw();
   }
 
@@ -70,16 +80,6 @@ impl ChartControl {
       x: ((c.t_us / iv) - origin) as f32,
       ohlc: [c.open as f32, c.high as f32, c.low as f32, c.close as f32],
     }
-  }
-
-  /// Live updates from a Snapshot: re-fold only the trail.
-  pub fn apply_updates(&mut self, ups: &[Candle]) {
-    let Some(first) = ups.first() else { return };
-    for c in ups {
-      upsert(&mut self.base, *c);
-    }
-    self.rebuild_from(first.t_us);
-    self.redraw();
   }
 
   /// History from GET /candles; re-apply anything that arrived over the WS meanwhile.
@@ -98,6 +98,7 @@ impl ChartControl {
     self.base.clear();
     self.rebuild_all();
     self.follow = true;
+    self.depth = None;
     self.redraw();
   }
 
@@ -120,6 +121,7 @@ impl ChartControl {
   fn rebuild_all(&mut self) {
     self.shown.clear();
     self.inst.clear();
+    self.vols.clear();
     self.rebuild_from(0);
   }
 
@@ -130,6 +132,7 @@ impl ChartControl {
     let b0 = self.base.partition_point(|c| c.t_us < bucket);
     self.shown.truncate(keep);
     self.inst.truncate(keep);
+    self.vols.truncate(keep);
     self.shown.extend(aggregate(&self.base[b0..], iv));
     if keep == 0 {
       self.origin = self.shown.first().map_or(0, |c| c.t_us / iv);
@@ -138,12 +141,33 @@ impl ChartControl {
     self
       .inst
       .extend(self.shown[keep..].iter().map(|c| Self::instance(c, iv, o)));
+    self
+      .vols
+      .extend(self.shown[keep..].iter().map(|c| c.volume as f32));
     self.renderer.sync(&self.inst, keep);
+  }
+
+  /// Mouse position in CSS px relative to the canvas, or None when it leaves.
+  pub fn set_cursor(&mut self, p: Option<(f64, f64)>) {
+    self.cursor = p;
+    self.redraw();
+  }
+
+  /// One snapshot = candle updates + book depth, with a single redraw.
+  pub fn apply_snapshot(&mut self, ups: &[Candle], bids: Vec<(f32, f32)>, asks: Vec<(f32, f32)>) {
+    self.depth = Some(Depth::new(bids, asks));
+    for c in ups {
+      upsert(&mut self.base, *c);
+    }
+    if let Some(first) = ups.first() {
+      self.rebuild_from(first.t_us);
+    }
+    self.redraw();
   }
 
   // view manipulation
 
-  /// `anchor`: 0..1 across the canvas.
+  /// `anchor`: 0..1 across the plot area.
   pub fn zoom_x(&mut self, factor: f64, anchor: f64) {
     let w = self.view.x_max - self.view.x_min;
     let nw = (w * factor).clamp(5.0, 1.0e6);
@@ -188,12 +212,27 @@ impl ChartControl {
       self.view.y_min = mn as f64 - pad;
       self.view.y_max = mx as f64 + pad;
     }
-    self.renderer.render(&self.view, lo..hi);
-    self.axes.draw(
-      &self.view,
-      self.renderer.size_px(),
-      self.interval_us,
-      self.origin,
-    );
+
+    let last = self
+      .inst
+      .last()
+      .map(|i| (i.ohlc[3], i.ohlc[3] >= i.ohlc[0]));
+    let extras = Extras {
+      vis: &self.inst[lo..hi],
+      vols: &self.vols[lo..hi],
+      last,
+      show_volume: self.show_volume,
+      depth: if self.show_depth {
+        self.depth.as_ref()
+      } else {
+        None
+      },
+      cursor: self.cursor,
+      candles: &self.shown[lo..hi],
+      show_tooltip: self.show_tooltip,
+    };
+    self
+      .renderer
+      .render(&self.view, lo..hi, self.interval_us, self.origin, &extras);
   }
 }

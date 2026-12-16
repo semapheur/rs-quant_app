@@ -39,7 +39,7 @@ fn vs(in: In) -> Out {
   let cl = in.ohlc.w;
 
   let hi = select(max(o, cl), h, is_wick);
-  let lo = select(max(o, cl), l, is_wick);
+  let lo = select(min(o, cl), l, is_wick);
 
   // vertical: both edges on whole pixels, at least 1px tall
   let y_top = round(px_y(hi));

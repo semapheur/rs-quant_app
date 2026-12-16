@@ -3,14 +3,16 @@ mod candle_chart_control;
 mod components;
 mod renderer;
 mod resize;
+mod text_atlas;
 
 use dioxus::prelude::*;
-use futures::StreamExt;
+use futures::{SinkExt, StreamExt};
 use gloo_net::websocket::{futures::WebSocket, Message};
-use lob_proto::Snapshot;
+use lob_proto::{Control, Snapshot};
 
 use candle_chart_control::{fetch_history, ChartCell};
 use components::candle_chart::CandleChart;
+use components::lob_control_panel::ControlPanel;
 
 static MAIN_CSS: Asset = asset!("./assets/main.css");
 
@@ -45,7 +47,8 @@ fn App() -> Element {
   let mut snap = use_signal(Snapshot::default);
   let chart: ChartCell = use_context_provider(|| ChartCell::default());
 
-  use_future(move || {
+  // One task owns the socket: it reads snapshots and writes Controls queued by the UI. Children send with `use_coroutine_handle::<Control>()`.
+  use_coroutine(move |ctl_rx: UnboundedReceiver<Control>| {
     let chart = chart.clone();
     async move {
       let ws = match WebSocket::open(&ws_url()) {
@@ -55,43 +58,63 @@ fn App() -> Element {
           return;
         }
       };
-      let (_write, mut read) = ws.split();
+      let (mut write, read) = ws.split();
+      let mut read = read.fuse();
+      let mut ctl_rx = ctl_rx.fuse();
       let mut last_epoch: Option<u32> = None;
 
-      while let Some(Ok(Message::Bytes(b))) = read.next().await {
-        let Ok(s) = postcard::from_bytes::<Snapshot>(&b) else {
-          continue;
-        };
+      loop {
+        futures::select! {
+          msg = read.next() => {
+            let b = match msg {
+              Some(Ok(Message::Bytes(b))) => b,
+              Some(Ok(_)) => continue,
+              _ => break,
+            };
+            let Ok(s) = postcard::from_bytes::<Snapshot>(&b) else { continue };
 
-        // server restarted the sim: drop old candles and reload histor
-        if last_epoch.is_some_and(|e| e != s.epoch) {
-          if let Some(c) = chart.borrow_mut().as_mut() {
-            c.reset();
-          }
-          if let Some(h) = fetch_history().await {
+            // server restarted the sim: drop old candles and reload history
+            if last_epoch.is_some_and(|e| e != s.epoch) {
+              if let Some(c) = chart.borrow_mut().as_mut() {
+                c.reset();
+              }
+              if let Some(h) = fetch_history().await {
+                if let Some(c) = chart.borrow_mut().as_mut() {
+                  c.load_history(h);
+                }
+              }
+            }
+            last_epoch = Some(s.epoch);
+
+            let bids: Vec<(f32, f32)> = s.bids.iter().map(|&(p, q)| (p as f32, q as f32)).collect();
+            let asks: Vec<(f32, f32)> = s.asks.iter().map(|&(p, q)| (p as f32, q as f32)).collect();
             if let Some(c) = chart.borrow_mut().as_mut() {
-              c.load_history(h);
+              c.apply_snapshot(&s.candles, bids, asks);
+            }
+            snap.set(s);
+          }
+          c = ctl_rx.next() => {
+            let Some(c) = c else { break };
+            if let Ok(bytes) = postcard::to_allocvec(&c) {
+              let _ = write.send(Message::Bytes(bytes)).await;
             }
           }
         }
-        last_epoch = Some(s.epoch);
-
-        if let Some(c) = chart.borrow_mut().as_mut() {
-          c.apply_updates(&s.candles);
-        }
-        snap.set(s)
       }
     }
   });
 
   rsx! {
-    document::Stylesheet{href: MAIN_CSS}
-    div {style: "display:grid;grid-template-columns:2fr 1fr;gap:var(--size-md);height:100%",
+    document::Stylesheet { href: MAIN_CSS }
+    div { style: "display:grid;grid-template-columns:2fr 1fr;gap:var(--size-md);height:100%",
       div {
         CandleChart {}
       }
-      Stats {snap}
-     }
+      div { style: "display:flex;flex-direction:column;gap:var(--size-md);",
+        ControlPanel { snap }
+        Stats { snap }
+      }
+    }
   }
 }
 
