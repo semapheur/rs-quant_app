@@ -1,0 +1,25 @@
+# Mamba-3 (MIMO rank 2) blocks over time, then TLOB-style attention across features, on the raw features.
+name = "mamba3-tlob"
+stem = "identity"      # blocks see the 47 features + mask channel (width 48), no learned projection
+pool = "mean"
+
+[[layers]]
+type = "bin"
+
+[[layers]]
+type = "mamba3"
+heads = 4              # heads must divide expand * 48
+d_state = 16           # even, because rope = true
+rank = 2               # MIMO rank, 1 = SISO
+trapezoid = true       # exponential-trapezoidal; false = Mamba-2's Euler rule
+rope = true            # complex state via data-dependent RoPE
+bidirectional = true
+repeat = 2
+
+[[layers]]
+type = "feature"       # attention across the 48 channels
+heads = 4
+dim = 32
+
+[[layers]]
+type = "swiglu"

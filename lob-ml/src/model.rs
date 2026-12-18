@@ -1,10 +1,15 @@
 //! Networks (Burn 0.22: no backend generic, the Device carries the backend).
 //!
 //! `Encoder`  [batch, features, time] (+ a mask channel) -> per-step states -> pooled embedding.
+//!            Its layers come from `NetCfg::arch` (see `arch.rs`, `blocks.rs`).
 //! `Net`      encoder + direction and move heads: the supervised baseline.
 //! `MaskedNet` encoder + a decoder that rebuilds hidden steps: self-supervised pretraining.
 //! The encoder is the same type in both, so their embeddings are directly comparable.
 
+use crate::arch::{ArchSpec, LayerSpec, Pool, Stem};
+use crate::blocks::{positions, AttnBlock, Block, ConvBlock, MambaBlock};
+use crate::feature::{BinBlock, FeatureBlock, SwigluBlock};
+use crate::ssd::{SsdBlock, SsdOpts};
 use burn::{
   module::Module,
   nn::{
@@ -18,40 +23,142 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct NetCfg {
   pub features: usize,
+  /// model width (already resolved from --channels / the arch file)
   pub channels: usize,
   pub embed: usize,
+  /// older run.json files have no arch and get the default cnn preset
+  #[serde(default)]
+  pub arch: ArchSpec,
+  /// steps per sample; feature attention and BiN are tied to it (0 in runs saved before it existed)
+  #[serde(default)]
+  pub window: usize,
+}
+
+impl NetCfg {
+  /// Width of the tensors the blocks see (features + mask channel with an identity stem).
+  pub fn width(&self) -> usize {
+    self.arch.width(self.channels, self.features)
+  }
 }
 
 #[derive(Module, Debug)]
 pub struct Encoder {
-  c1: Conv1d,
-  c2: Conv1d,
-  c3: Conv1d,
+  stem: Option<Conv1d>,
+  blocks: Vec<Block>,
   proj: Linear,
+  pool: usize,
+  needs_pos: bool,
 }
 
 impl Encoder {
+  /// The spec must have passed `ArchSpec::validate(cfg.channels)`.
   pub fn new(cfg: &NetCfg, device: &Device) -> Self {
-    let conv = |i: usize, o: usize, k: usize| {
-      Conv1dConfig::new(i, o, k)
-        .with_padding(PaddingConfig1d::Same)
-        .init(device)
-    };
+    let (c, a) = (cfg.width(), &cfg.arch);
+    let mut blocks = Vec::new();
+    for l in &a.layers {
+      for _ in 0..l.repeat() {
+        blocks.push(match *l {
+          LayerSpec::Conv { kernel, .. } => Block::Conv(ConvBlock::new(c, kernel, device)),
+          LayerSpec::Attention { heads, ff_mult, .. } => {
+            Block::Attn(AttnBlock::new(c, heads, ff_mult, device))
+          }
+          LayerSpec::Mamba {
+            d_state,
+            expand,
+            d_conv,
+            bidirectional,
+            ..
+          } => Block::Mamba(MambaBlock::new(
+            c,
+            d_state,
+            expand,
+            d_conv,
+            bidirectional,
+            device,
+          )),
+          LayerSpec::Mamba2 {
+            heads,
+            d_state,
+            expand,
+            d_conv,
+            chunk,
+            bidirectional,
+            ..
+          } => Block::Ssd(SsdBlock::new(
+            c,
+            SsdOpts::mamba2(heads, d_state, expand, d_conv, chunk),
+            bidirectional,
+            device,
+          )),
+          LayerSpec::Mamba3 {
+            heads,
+            d_state,
+            expand,
+            rank,
+            trapezoid,
+            rope,
+            conv,
+            d_conv,
+            chunk,
+            bidirectional,
+            ..
+          } => {
+            let opts = SsdOpts::mamba3(
+              heads,
+              d_state,
+              expand,
+              rank,
+              trapezoid,
+              rope,
+              conv.then_some(d_conv),
+              chunk,
+            );
+            Block::Ssd(SsdBlock::new(c, opts, bidirectional, device))
+          }
+          LayerSpec::Feature {
+            heads,
+            dim,
+            ff_mult,
+            ..
+          } => Block::Feature(FeatureBlock::new(
+            c, cfg.window, heads, dim, ff_mult, device,
+          )),
+          LayerSpec::Bin {} => Block::Bin(BinBlock::new(c, cfg.window, device)),
+          LayerSpec::Swiglu { ff_mult, .. } => Block::Swiglu(SwigluBlock::new(c, ff_mult, device)),
+        });
+      }
+    }
+    let pooled = if a.pool == Pool::MeanMax { 2 * c } else { c };
     Self {
       // one extra input channel marks which steps are hidden
-      c1: conv(cfg.features + 1, cfg.channels, 5),
-      c2: conv(cfg.channels, cfg.channels, 5),
-      c3: conv(cfg.channels, cfg.channels, 3),
-      proj: LinearConfig::new(2 * cfg.channels, cfg.embed).init(device),
+      stem: (a.stem == Stem::Conv).then(|| {
+        Conv1dConfig::new(cfg.features + 1, c, a.stem_kernel)
+          .with_padding(PaddingConfig1d::Same)
+          .init(device)
+      }),
+      blocks,
+      proj: LinearConfig::new(pooled, cfg.embed).init(device),
+      pool: a.pool.code(),
+      needs_pos: a.has_attention(),
     }
   }
 
   /// Per-step states [batch, channels, time]. `mask` is [batch, 1, time], 1 where a step is hidden.
   pub fn states(&self, x: Tensor<3>, mask: Tensor<3>) -> Tensor<3> {
     let x = Tensor::cat(vec![x, mask], 1);
-    let x = relu(self.c1.forward(x));
-    let x = relu(self.c2.forward(x));
-    relu(self.c3.forward(x))
+    let mut s = match &self.stem {
+      Some(stem) => stem.forward(x),
+      None => x,
+    };
+    if self.needs_pos {
+      let [_, c, t] = s.dims();
+      let pos = positions(c, t, &s.device());
+      s = s + pos;
+    }
+    for b in &self.blocks {
+      s = b.forward(s);
+    }
+    s
   }
 
   /// Representation of a fully visible window: [batch, embed].
@@ -60,9 +167,18 @@ impl Encoder {
     let mask = Tensor::zeros([b, 1, t], &x.device());
     let s = self.states(x, mask);
     let [_, c, _] = s.dims();
-    let mean = s.clone().mean_dim(2).reshape([b, c]);
-    let max = s.max_dim(2).reshape([b, c]);
-    relu(self.proj.forward(Tensor::cat(vec![mean, max], 1)))
+    let pooled = match self.pool {
+      0 => Tensor::cat(
+        vec![
+          s.clone().mean_dim(2).reshape([b, c]),
+          s.max_dim(2).reshape([b, c]),
+        ],
+        1,
+      ),
+      1 => s.mean_dim(2).reshape([b, c]),
+      _ => s.narrow(2, t - 1, 1).reshape([b, c]),
+    };
+    relu(self.proj.forward(pooled))
   }
 }
 
@@ -99,7 +215,7 @@ impl MaskedNet {
   pub fn new(cfg: &NetCfg, device: &Device) -> Self {
     Self {
       enc: Encoder::new(cfg, device),
-      dec: Conv1dConfig::new(cfg.channels, cfg.features, 1).init(device),
+      dec: Conv1dConfig::new(cfg.width(), cfg.features, 1).init(device),
     }
   }
 
@@ -125,4 +241,29 @@ pub fn to_vec<const D: usize>(t: Tensor<D>) -> Vec<f32> {
 
 pub fn scalar(t: Tensor<1>) -> f32 {
   to_vec(t)[0]
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::arch::{preset, PRESETS};
+  use crate::features::N_FEATURES;
+
+  #[test]
+  fn every_preset_builds_and_embeds() {
+    let dev = Device::default();
+    for name in PRESETS {
+      let cfg = NetCfg {
+        features: N_FEATURES,
+        channels: 16,
+        embed: 8,
+        arch: preset(name).unwrap(),
+        window: 12,
+      };
+      cfg.arch.validate(cfg.width(), cfg.window).unwrap();
+      let enc = Encoder::new(&cfg, &dev);
+      let x = Tensor::zeros([2, N_FEATURES, 12], &dev);
+      assert_eq!(enc.embed(x).dims(), [2, 8], "{name}");
+    }
+  }
 }

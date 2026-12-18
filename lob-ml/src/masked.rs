@@ -104,6 +104,8 @@ pub fn train_masked(
     features: N_FEATURES,
     channels: cfg.channels,
     embed: cfg.embed,
+    arch: cfg.arch.clone(),
+    window: ds.window,
   };
   let devices = &rt.train_devices;
   if cfg.batch < devices.len() {
@@ -118,6 +120,11 @@ pub fn train_masked(
   }
 
   let mut model = MaskedNet::new(&net_cfg, &devices[0]);
+  println!(
+    "architecture {}: {} parameters",
+    cfg.arch.name,
+    model.num_params()
+  );
   let mut optim = adam(cfg.precision).init();
   let mut rng = Rng::new(cfg.seed);
   let mut best: Option<(f64, MaskedNet)> = None;

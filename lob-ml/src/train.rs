@@ -3,6 +3,7 @@
 //! visible and easy to swap for another objective; see `masked.rs` for self-supervision.
 //! Device handling, streaming and multi-GPU live in `engine.rs`; precision in `precision.rs`.
 
+use crate::arch::ArchSpec;
 use crate::dataset::{thin, Dataset, LabelSpec, Norm, Sample, Split};
 use crate::engine::{parallel_loss, Feed, Runtime, StreamCfg};
 use crate::features::{IMBALANCE_IDX, N_FEATURES};
@@ -30,6 +31,7 @@ pub struct TrainCfg {
   pub lr: f64,
   pub channels: usize,
   pub embed: usize,
+  pub arch: ArchSpec,
   pub flat_frac: f64,
   pub reg_weight: f64,
   pub mask_ratio: f64,
@@ -343,6 +345,8 @@ pub fn train(
     features: N_FEATURES,
     channels: cfg.channels,
     embed: cfg.embed,
+    arch: cfg.arch.clone(),
+    window: ds.window,
   };
   let devices = &rt.train_devices;
   if cfg.batch < devices.len() {
@@ -357,6 +361,11 @@ pub fn train(
   }
 
   let mut model = Net::new(&net_cfg, &devices[0]);
+  println!(
+    "architecture {}: {} parameters",
+    cfg.arch.name,
+    model.num_params()
+  );
   let mut optim = adam(cfg.precision).init();
   let ces: Vec<CrossEntropyLoss> = devices
     .iter()
@@ -517,6 +526,10 @@ pub fn train(
 /// Re-run the frozen-representation evaluation on a saved run (either objective).
 pub fn probe_saved(run_dir: &Path, data_dir: &Path) -> Result<(), Box<dyn Error>> {
   let info: RunInfo = serde_json::from_slice(&fs::read(run_dir.join("run.json"))?)?;
+  let mut net = info.net.clone();
+  if net.window == 0 {
+    net.window = info.window;
+  }
   let rt = Runtime::new(1, info.precision, info.seed)?; // the saved weights are in this dtype
   let light = info.eval_episodes > 0;
   let mut ds = Dataset::load(
@@ -556,17 +569,17 @@ pub fn probe_saved(run_dir: &Path, data_dir: &Path) -> Result<(), Box<dyn Error>
   let store_path = run_dir.join("model.bpk");
   let encoder: Encoder = match info.objective.as_str() {
     "masked" => {
-      let mut m = MaskedNet::new(&info.net, &rt.plain);
+      let mut m = MaskedNet::new(&net, &rt.plain);
       m.load_from(&mut BurnpackStore::from_file(store_path))?;
       m.enc
     }
     _ => {
-      let mut m = Net::new(&info.net, &rt.plain);
+      let mut m = Net::new(&net, &rt.plain);
       m.load_from(&mut BurnpackStore::from_file(store_path))?;
       m.enc
     }
   };
-  let random = random_encoder(&info.net, &rt.plain, 1);
+  let random = random_encoder(&net, &rt.plain, 1);
   let sets = eval_sets(&prep, &info.holdout);
   let sets_ref: Vec<(&str, &[Sample])> = sets.iter().map(|(n, s)| (n.as_str(), *s)).collect();
   let suite = probe::run_suite(

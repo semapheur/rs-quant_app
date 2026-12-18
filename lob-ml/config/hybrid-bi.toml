@@ -1,0 +1,25 @@
+# Custom architecture: bidirectional Mamba blocks with attention in between, mean pooling.
+# Start from a preset with:  cargo run -p lob-ml -- arch mamba > configs/mine.toml
+name = "hybrid-bi"
+channels = 96          # optional: overrides --channels
+embed = 64             # optional: overrides --embed
+stem_kernel = 3
+pool = "mean"          # mean_max | mean | last
+
+[[layers]]
+type = "mamba"
+d_state = 16
+expand = 2
+d_conv = 4
+bidirectional = true
+repeat = 2
+
+[[layers]]
+type = "attention"
+heads = 4              # must divide channels
+ff_mult = 2
+
+[[layers]]
+type = "mamba"
+bidirectional = true
+repeat = 2

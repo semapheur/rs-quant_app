@@ -28,6 +28,7 @@ build:
 # For the fastest CPU code (longer compile): just profile=fast gen
 # ---------------------------------------------------------------------------
 
+arch := "cnn"
 data := "data"
 runs := "runs"
 profile := "release"
@@ -51,7 +52,7 @@ pool := "0"
 pool_steps := "200"
 eval_episodes := "0"
 gpu_backend := "wgpu"
-train_args := "--window " + window + " --horizon " + horizon + " --steps " + steps + " --batch " + batch + " --lr " + lr + " --seed " + seed + " --precision " + precision + " --loss-scale " + loss_scale + " --gpus " + gpus + " --pool-episodes " + pool + " --pool-steps " + pool_steps + " --eval-episodes " + eval_episodes
+train_args :=  "--window " + window + " --horizon " + horizon + " --steps " + steps + " --batch " + batch + " --lr " + lr + " --seed " + seed + " --precision " + precision + " --loss-scale " + loss_scale + " --gpus " + gpus + " --pool-episodes " + pool + " --pool-steps " + pool_steps + " --eval-episodes " + eval_episodes + " --arch " + arch
 
 # Run every unit test in the workspace (UI excluded)
 test:

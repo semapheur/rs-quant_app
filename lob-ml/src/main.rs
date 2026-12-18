@@ -18,9 +18,12 @@
 //! (direction, and the simulator's hidden state), against an untrained encoder and raw
 //! features. That table is how supervised and self-supervised runs are compared.
 
+mod arch;
+mod blocks;
 mod cache;
 mod dataset;
 mod engine;
+mod feature;
 mod features;
 mod gpu;
 mod masked;
@@ -28,6 +31,7 @@ mod model;
 mod precision;
 mod probe;
 mod rng;
+mod ssd;
 mod train;
 
 use clap::{Args, Parser, Subcommand};
@@ -46,6 +50,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+  /// List presets, or print one (or a file) as TOML to use as a starting point
+  Arch { spec: Option<String> },
   /// Train, evaluate and probe
   Train(TrainArgs),
   /// Featurise every episode and store the cache (later runs then skip the slow replay)
@@ -64,6 +70,9 @@ enum Cmd {
 
 #[derive(Args)]
 struct TrainArgs {
+  /// architecture: a preset (cnn, transformer, mamba, bimamba, hybrid) or a .toml/.json file
+  #[arg(long, default_value = "cnn")]
+  arch: String,
   /// directory of ep-* episodes (as written by lob-gen)
   data: PathBuf,
   #[arg(long, default_value = "runs/baseline")]
@@ -149,8 +158,17 @@ fn parse_kind(s: &str) -> Result<ModelKind, String> {
   }
 }
 
+fn show_arch(spec: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
+  match spec {
+    None => println!("presets: {}", arch::PRESETS.join(", ")),
+    Some(s) => println!("{}", toml::to_string_pretty(&arch::resolve(&s)?)?),
+  }
+  Ok(())
+}
+
 fn main() {
   let result = match Cli::parse().cmd {
+    Cmd::Arch { spec } => show_arch(spec),
     Cmd::Train(a) => run_train(a),
     Cmd::Cache { data } => build_cache(&data),
     Cmd::Probe { run, data } => train::probe_saved(&run, &data),
@@ -220,14 +238,20 @@ fn run_train(a: TrainArgs) -> Result<(), Box<dyn std::error::Error>> {
       .map_or(String::new(), |h| format!(" (test = every {h} episode)"))
   );
 
+  let spec = arch::resolve(&a.arch)?;
+  let channels = spec.channels.unwrap_or(a.channels);
+  let embed = spec.embed.unwrap_or(a.embed);
+  spec.validate(spec.width(channels, features::N_FEATURES), a.window)?;
+
   let cfg = TrainCfg {
     objective: a.objective.clone(),
     holdout: a.holdout.clone(),
     steps: a.steps,
     batch: a.batch,
     lr: a.lr,
-    channels: a.channels,
-    embed: a.embed,
+    channels,
+    embed,
+    arch: spec,
     flat_frac: a.flat_frac,
     reg_weight: a.reg_weight,
     mask_ratio: a.mask_ratio.clamp(0.05, 0.9),
