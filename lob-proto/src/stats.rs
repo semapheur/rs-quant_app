@@ -1,3 +1,6 @@
+//! Statistics behind the stylized-facts panel. Pure functions, no I/O,
+//! so they can be unit-tested natively (`cargo test -p lob-proto`).
+
 use crate::{Candle, TradeMsg};
 use std::collections::BTreeMap;
 
@@ -184,6 +187,104 @@ fn ols(p: &[(f64, f64)]) -> Option<(f64, f64)> {
   Some((b, my - b * mx))
 }
 
+/// Volume per bucket on the same dense grid as `dense_closes` (0 where nothing traded).
+pub fn dense_volumes(agg: &[Candle], interval_us: u64) -> Vec<f64> {
+  let step = interval_us.max(1);
+  let mut out = Vec::with_capacity(agg.len());
+  let mut prev: Option<&Candle> = None;
+  for c in agg {
+    if let Some(p) = prev {
+      let gap = (c.t_us.saturating_sub(p.t_us)) / step;
+      for _ in 1..gap {
+        out.push(0.0);
+      }
+    }
+    out.push(c.volume as f64);
+    prev = Some(c);
+  }
+  out
+}
+
+/// Pearson correlation; None if either series is constant or there are too few points.
+pub fn corr(x: &[f64], y: &[f64]) -> Option<f64> {
+  let n = x.len().min(y.len());
+  if n < 3 {
+    return None;
+  }
+  let (mx, my) = (mean(&x[..n]), mean(&y[..n]));
+  let (mut sxy, mut sxx, mut syy) = (0.0, 0.0, 0.0);
+  for i in 0..n {
+    let (dx, dy) = (x[i] - mx, y[i] - my);
+    sxy += dx * dy;
+    sxx += dx * dx;
+    syy += dy * dy;
+  }
+  if sxx <= 0.0 || syy <= 0.0 {
+    None
+  } else {
+    Some(sxy / (sxx * syy).sqrt())
+  }
+}
+
+/// Hill estimator of the tail index from the largest `frac` of the NON-ZERO values.
+/// Prices live on a tick grid, so many returns are tied; treat the result as indicative.
+pub fn hill_tail_index(abs: &[f64], frac: f64) -> Option<f64> {
+  let mut x: Vec<f64> = abs.iter().copied().filter(|v| *v > 0.0).collect();
+  if x.len() < 50 {
+    return None;
+  }
+  x.sort_by(|a, b| b.total_cmp(a));
+  let k = ((x.len() as f64 * frac).ceil() as usize).clamp(10, x.len() - 1);
+  let xk = x[k];
+  let s: f64 = x[..k].iter().map(|v| (v / xk).ln()).sum();
+  if s > 0.0 {
+    Some(k as f64 / s)
+  } else {
+    None
+  }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PowerFit {
+  /// decay exponent: acf(k) ~ k^-gamma
+  pub gamma: f64,
+  pub r2: f64,
+  pub points: usize,
+}
+
+/// Fit a power law to an autocorrelation function using only lags (1-based) whose value
+/// is above `floor` (the noise level). None if fewer than 5 lags qualify.
+pub fn power_law_fit(acf: &[f64], floor: f64) -> Option<PowerFit> {
+  let pts: Vec<(f64, f64)> = acf
+    .iter()
+    .enumerate()
+    .filter(|(_, r)| **r > floor.max(0.0))
+    .map(|(i, r)| (((i + 1) as f64).ln(), r.ln()))
+    .collect();
+  if pts.len() < 5 {
+    return None;
+  }
+  let (b, _) = ols(&pts)?;
+  let n = pts.len() as f64;
+  let (mx, my) = (
+    pts.iter().map(|p| p.0).sum::<f64>() / n,
+    pts.iter().map(|p| p.1).sum::<f64>() / n,
+  );
+  let sxx: f64 = pts.iter().map(|p| (p.0 - mx).powi(2)).sum();
+  let syy: f64 = pts.iter().map(|p| (p.1 - my).powi(2)).sum();
+  let sxy: f64 = pts.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
+  let r2 = if sxx > 0.0 && syy > 0.0 {
+    sxy * sxy / (sxx * syy)
+  } else {
+    0.0
+  };
+  Some(PowerFit {
+    gamma: -b,
+    r2,
+    points: pts.len(),
+  })
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -231,5 +332,38 @@ mod tests {
     }
     let e = impact(&trades, w).fit.expect("fit").0;
     assert!((0.4..0.6).contains(&e), "exponent {e}");
+  }
+}
+
+#[cfg(test)]
+mod more_tests {
+  use super::*;
+
+  #[test]
+  fn corr_of_linear_relation_is_one() {
+    let x: Vec<f64> = (0..50).map(|i| i as f64).collect();
+    let y: Vec<f64> = x.iter().map(|v| 2.0 * v + 1.0).collect();
+    assert!((corr(&x, &y).unwrap() - 1.0).abs() < 1e-9);
+    assert!(corr(&x, &vec![1.0; 50]).is_none());
+  }
+
+  #[test]
+  fn hill_recovers_pareto_index() {
+    let n = 20_000;
+    let x: Vec<f64> = (0..n)
+      .map(|i| (1.0 - (i as f64 + 0.5) / n as f64).powf(-1.0 / 3.0))
+      .collect();
+    let a = hill_tail_index(&x, 0.05).unwrap();
+    assert!((a - 3.0).abs() < 0.4, "alpha {a}");
+  }
+
+  #[test]
+  fn power_law_fit_recovers_exponent() {
+    let acf: Vec<f64> = (1..=50).map(|k| 0.5 * (k as f64).powf(-0.4)).collect();
+    let f = power_law_fit(&acf, 0.0).unwrap();
+    assert!((f.gamma - 0.4).abs() < 1e-6 && f.r2 > 0.999);
+    // geometric decay is a poor power law once the noise floor cuts the tail
+    let geo: Vec<f64> = (1..=50).map(|k| 0.6f64.powi(k)).collect();
+    assert!(power_law_fit(&geo, 0.1).is_none());
   }
 }

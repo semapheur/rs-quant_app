@@ -1,6 +1,9 @@
+use serde::{Deserialize, Serialize};
+
+pub mod model;
 pub mod stats;
 
-use serde::{Deserialize, Serialize};
+pub use model::{ModelConfig, ModelInfo, ModelKind, ParamSpec, Preset};
 
 pub const BASE_US: u64 = 100_000; // base resolution: 100ms of sim time
 
@@ -12,63 +15,12 @@ pub struct TradeMsg {
   pub buyer_initiated: bool,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
-pub struct SimParams {
-  pub limit: f64,
-  pub market: f64,
-  pub cancel: f64,
-  pub offset_scale: f64,
-  pub market_size: u32,
-  pub limit_size: u32,
-  pub size_alpha: f64,
-  pub size_cap: u32,
-  pub flow_persist: f64,
-  pub vol_kappa: f64,
-  pub vol_sigma: f64,
-  pub fund_sigma: f64,
-  pub fund_weight: f64,
-  pub offset_alpha: f64,
-  pub tod_amp: f64,
-  pub tod_period_s: f64,
-  pub vol_liq: f64,
-  pub jump_rate: f64,
-  pub jump_scale: f64,
-  pub jump_kick: f64,
-}
-
-impl Default for SimParams {
-  fn default() -> Self {
-    Self {
-      limit: 200.0,
-      market: 40.0,
-      cancel: 0.5,
-      offset_scale: 6.0,
-      market_size: 5,
-      limit_size: 10,
-      size_alpha: 2.2,
-      size_cap: 200,
-      flow_persist: 0.6,
-      vol_kappa: 0.01,
-      vol_sigma: 0.12,
-      fund_sigma: 0.5,
-      fund_weight: 0.3,
-      offset_alpha: 2.5,
-      tod_amp: 0.3,
-      tod_period_s: 3600.0,
-      vol_liq: 0.8,
-      jump_rate: 0.02, // about one news event per 50 sim-seconds
-      jump_scale: 3.0,
-      jump_kick: 0.5,
-    }
-  }
-}
-
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
 pub struct Snapshot {
   pub seq: u64,
-  pub epoch: u32, // bumps on Reset so clients drop stale candles
+  pub epoch: u32, // bumps on Reset or a model switch so clients drop stale candles
   pub sim_time_s: f64,
-  pub params: SimParams,
+  pub config: ModelConfig, // which model is running, and its parameters
   pub speed: f64,
   pub paused: bool,
   pub bids: Vec<(u32, u64)>,
@@ -81,7 +33,9 @@ pub struct Snapshot {
 pub enum Control {
   Pause(bool),
   SetSpeed(f64),
-  SetParams(SimParams),
+  /// New parameters. If `kind` differs from the running model, the server
+  /// builds the new model and restarts the book.
+  SetConfig(ModelConfig),
   Reset(u64),
 }
 
@@ -119,11 +73,11 @@ impl Candle {
     self.high = self.high.max(later.high);
     self.low = self.low.min(later.low);
     self.close = later.close;
-    self.volume += later.volume as u64;
+    self.volume += later.volume;
   }
 }
 
-/// base must be sorted by t_us wutg unique timestamps
+/// base must be sorted by t_us with unique timestamps
 pub fn aggregate(base: &[Candle], interval_us: u64) -> Vec<Candle> {
   let mut out: Vec<Candle> =
     Vec::with_capacity(base.len() / (interval_us / BASE_US).max(1) as usize + 1);
@@ -143,6 +97,7 @@ pub fn upsert(base: &mut Vec<Candle>, c: Candle) {
   match base.last().map(|l| l.t_us) {
     Some(t) if t == c.t_us => *base.last_mut().unwrap() = c,
     Some(t) if t > c.t_us => {
+      // older than the last candle: replace it if it exists, otherwise ignore
       if let Ok(i) = base.binary_search_by_key(&c.t_us, |x| x.t_us) {
         base[i] = c;
       }

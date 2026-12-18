@@ -108,53 +108,14 @@ fn App() -> Element {
 
   rsx! {
     document::Stylesheet { href: MAIN_CSS }
-    div { style: "display:grid;grid-template-columns:2fr 1fr;gap:var(--size-md);height:100%",
+    div { style: "display:grid;grid-template-columns:2fr 1fr;gap:var(--size-md);height:100%;",
       div {
         CandleChart {}
       }
-      div { style: "display:flex;flex-direction:column;gap:var(--size-md);",
+      div { style: "display:flex;flex-direction:column;gap:var(--size-md);height:100%;overflow-y:scroll;",
         ControlPanel { snap }
         StylizedFacts { snap }
       }
-    }
-  }
-}
-
-#[component]
-fn Stats(snap: Signal<Snapshot>) -> Element {
-  let s = snap.read();
-  let spread = match (s.bids.first(), s.asks.first()) {
-    (Some(b), Some(a)) => Some(a.0 as i64 - b.0 as i64),
-    _ => None,
-  };
-  rsx! {div { "t = {s.sim_time_s:.2}s  spread = {spread:?} ticks" }}
-}
-
-#[component]
-fn DepthChart(snap: Signal<Snapshot>) -> Element {
-  let s = snap.read();
-  // cumulative depth as ONE svg path per side: cheap to diff
-  let path = |levels: &[(u32, u64)], sign: f64| {
-    let mut cum = 0u64;
-    let mut d = String::new();
-    for (i, (p, q)) in levels.iter().enumerate() {
-      cum += q;
-      d.push_str(&format!(
-        "{}{},{} ",
-        if i == 0 { "M" } else { "L" },
-        *p as f64 * sign,
-        -(cum as f64)
-      ))
-    }
-    d
-  };
-  let bid_d = path(&s.bids, 1.0);
-  let ask_d = path(&s.asks, 1.0);
-  let mid = s.bids.first().map(|b| b.0).unwrap_or(0) as f64;
-  rsx! {
-      svg {width: "100%", height: "320", view_box: "{mid - 30.0} -3000 60 3000", preserve_aspect_ratio: "none",
-        path {d: "{bid_d}", fill: "none", stroke: "#2ecc71", stroke_width: "0.3"}
-        path {d: "{ask_d}", fill: "none", stroke: "#e74c3c", stroke_width: "0.3"}
     }
   }
 }

@@ -5,4 +5,5 @@ edition = "2021"
 
 [dependencies]
 lob-core = {path = "../lob-core"}
+lob-proto = { path = "../lob-proto" }
 rand = "0.10.5"

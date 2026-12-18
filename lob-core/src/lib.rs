@@ -32,6 +32,9 @@ pub enum Event {
   },
   Cancelled {
     id: OrderId,
+    side: Side,
+    price: Price,
+    quantity: Quantity,
   },
 }
 
@@ -112,8 +115,14 @@ impl Book {
   pub fn cancel(&mut self, id: OrderId, out: &mut Vec<Event>) -> bool {
     match self.index.get(&id).copied() {
       Some(idx) => {
+        let n = self.nodes[idx as usize];
         self.remove(idx);
-        out.push(Event::Cancelled { id });
+        out.push(Event::Cancelled {
+          id,
+          side: n.side,
+          price: n.price,
+          quantity: n.quantity,
+        });
         true
       }
       None => false,

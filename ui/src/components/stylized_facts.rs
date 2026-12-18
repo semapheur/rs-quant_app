@@ -1,11 +1,12 @@
 use dioxus::prelude::*;
 use lob_proto::stats::{self, Impact};
-use lob_proto::{aggregate, parse_interval, SimParams, Snapshot, TradeMsg};
+use lob_proto::{aggregate, parse_interval, upsert, Candle, ModelConfig, Snapshot, TradeMsg};
 use std::f64::consts::PI;
 
 const LAGS: usize = 25;
 const MAX_RET: usize = 6000;
 const MAX_TRADES: usize = 30_000;
+const MAX_CANDLES: usize = 60_000; // 100 ms base candles: about 100 minutes of sim time
 const SPREAD_MAX: usize = 20;
 const DEPTH_LEVELS: usize = 20;
 const HIST_BINS: usize = 49;
@@ -24,12 +25,13 @@ const AMBER: &str = "#e0a030";
 
 struct Accum {
   epoch: u32,
-  params: Option<SimParams>,
+  params: Option<ModelConfig>,
   last_sim_time: f64,
   last_calc_seq: Option<u64>,
   window_start_us: u64,
   last_trade_t: Option<u64>,
   trades: Vec<TradeMsg>,
+  candles: Vec<Candle>, // base candles, upserted from each snapshot (they carry only recent ones)
   spread: [u64; SPREAD_MAX],
   depth: [f64; DEPTH_LEVELS],
   book_n: u64,
@@ -45,6 +47,7 @@ impl Accum {
       window_start_us: 0,
       last_trade_t: None,
       trades: Vec::new(),
+      candles: Vec::new(),
       spread: [0; SPREAD_MAX],
       depth: [0.0; DEPTH_LEVELS],
       book_n: 0,
@@ -56,6 +59,7 @@ impl Accum {
     self.window_start_us = start_us;
     self.last_trade_t = None;
     self.trades.clear();
+    self.candles.clear();
     self.spread = [0; SPREAD_MAX];
     self.depth = [0.0; DEPTH_LEVELS];
     self.book_n = 0;
@@ -94,10 +98,8 @@ fn interval_us(s: &str) -> u64 {
   parse_interval(s).unwrap_or(1_000_000)
 }
 
-fn compute(a: &Accum, s: &Snapshot, interval_us: u64) -> Facts {
-  // candles: only those since the stats window started
-  let i = s.candles.partition_point(|c| c.t_us < a.window_start_us);
-  let agg = aggregate(&s.candles[i..], interval_us);
+fn compute(a: &Accum, interval_us: u64) -> Facts {
+  let agg = aggregate(&a.candles, interval_us);
   let mut closes = stats::dense_closes(&agg, interval_us);
   closes.pop(); // the last bucket is still forming
   if closes.len() > MAX_RET + 1 {
@@ -490,15 +492,15 @@ pub fn StylizedFacts(snap: Signal<Snapshot>) -> Element {
     if a.epoch != s.epoch || s.sim_time_s < a.last_sim_time {
       a.clear(0);
       a.epoch = s.epoch;
-      a.params = Some(s.params);
+      a.params = Some(s.config.clone());
       a.last_sim_time = -1.0;
       cleared = true;
-    } else if a.params != Some(s.params) {
+    } else if a.params.as_ref() != Some(&s.config) {
       if *auto_clear.peek() {
         a.clear((s.sim_time_s * 1e6) as u64);
         cleared = true;
       }
-      a.params = Some(s.params);
+      a.params = Some(s.config.clone());
     }
     if cleared {
       facts.set(Facts::default());
@@ -526,6 +528,18 @@ pub fn StylizedFacts(snap: Signal<Snapshot>) -> Element {
         let d = a.trades.len() - MAX_TRADES;
         a.trades.drain(..d);
       }
+    }
+
+    // candles: a snapshot carries the newly finished ones plus the one still forming
+    // (which reappears with updated values), so upsert by timestamp
+    for c in &s.candles {
+      if c.t_us >= start {
+        upsert(&mut a.candles, *c);
+      }
+    }
+    if a.candles.len() > MAX_CANDLES {
+      let d = a.candles.len() - MAX_CANDLES;
+      a.candles.drain(..d);
     }
 
     // book sample: spread and depth measured from the touch
@@ -557,7 +571,7 @@ pub fn StylizedFacts(snap: Signal<Snapshot>) -> Element {
     {
       a.last_calc_seq = Some(s.seq);
       let us = interval_us(&interval.peek());
-      facts.set(compute(&a, &s, us));
+      facts.set(compute(&a, us));
     }
   });
 
@@ -581,7 +595,7 @@ pub fn StylizedFacts(snap: Signal<Snapshot>) -> Element {
               onchange: move |e| {
                 interval.set(e.value());
                 let us = interval_us(&e.value());
-                facts.set(compute(&acc.peek(), &snap.peek(), us));
+                facts.set(compute(&acc.peek(), us));
               },
               for o in ["100ms", "500ms", "1s", "5s"] {
                 option { key: "{o}", value: "{o}", selected: iv == o, "{o}" }
