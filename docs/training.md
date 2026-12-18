@@ -829,15 +829,3 @@ For a sample ending at step `t`, the move is `mid[t + horizon] - mid[t]` in tick
 - flat otherwise.
 
 A sample is valid only if the step is after the warm-up, a full window lies behind it, and both mid prices exist (neither side of the book was empty).
-
-### D. Repository layout added by the pipeline
-
-```
-lob-data/      episode format, writer, reader, book replay
-lob-gen/       headless generator
-lob-report/    quality report
-lob-ml/        features, feature cache, device-resident data, training, probes
-docs/TRAINING.md   this guide
-data/          generated episodes          (not committed)
-runs/          trained models and metrics  (not committed)
-```
