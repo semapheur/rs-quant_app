@@ -48,6 +48,9 @@ pub struct Dataset {
   pub horizon: usize,
   stats: Vec<FeatStats>,
   dirs: Vec<PathBuf>,
+  pub aux_horizons: Vec<usize>,
+  /// feature columns switched off for an ablation (see `set_ablation`)
+  ablate: Vec<usize>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -121,6 +124,23 @@ impl Split {
   }
 }
 
+/// Walk-forward layout over the episodes in name order (assumed chronological):
+/// train | embargo | validation | embargo | test, repeated for `folds` consecutive test blocks.
+#[derive(Clone, Copy, Debug)]
+pub struct WalkForward {
+  pub folds: usize,
+  /// episodes per test block (0 = auto)
+  pub test: usize,
+  /// episodes per validation block (0 = same as the test block)
+  pub val: usize,
+  /// episodes left out between train and validation, and between validation and test
+  pub embargo: usize,
+  /// cap on training episodes, most recent first (0 = expanding window)
+  pub train_window: usize,
+}
+
+const MIN_TRAIN_EPISODES: usize = 2;
+
 impl Dataset {
   /// Build a dataset from in-memory episodes (tests; `load` builds real ones).
   #[cfg(test)]
@@ -136,6 +156,8 @@ impl Dataset {
       horizon: horizon.max(1),
       stats,
       dirs,
+      aux_horizons: Vec::new(),
+      ablate: Vec::new(),
     }
   }
 
@@ -209,6 +231,8 @@ impl Dataset {
       horizon: horizon.max(1),
       stats,
       dirs: paths,
+      aux_horizons: Vec::new(),
+      ablate: Vec::new(),
     })
   }
 
@@ -290,17 +314,20 @@ impl Dataset {
   }
 
   /// All valid samples in the given episodes, every `stride` steps.
-  /// Valid = after the warm-up, a full window behind, a mid price now and at the horizon.
-  /// Needs only the per-step mid prices, so it works on light episodes.
+  /// Valid = the WHOLE window lies after the warm-up (the book has settled and the
+  /// normalisation statistics, which skip the warm-up, describe it), and there is a mid price
+  /// now and at every horizon. Needs only the per-step mid prices, so it works on light episodes.
   pub fn samples(&self, eps: &[usize], stride: usize) -> Vec<Sample> {
     let mut out = Vec::new();
+    let maxh = self.max_horizon();
+    let hs = self.horizons();
     for &e in eps {
       let d = &self.eps[e];
-      let start = d.warmup_steps.max(self.window - 1);
-      let end = d.steps.saturating_sub(self.horizon);
+      let start = d.warmup_steps + self.window - 1;
+      let end = d.steps.saturating_sub(maxh);
       let mut t = start;
       while t < end {
-        if d.mid[t].is_finite() && d.mid[t + self.horizon].is_finite() {
+        if d.mid[t].is_finite() && hs.iter().all(|&h| d.mid[t + h].is_finite()) {
           out.push(Sample {
             ep: e as u32,
             t: t as u32,
@@ -312,14 +339,14 @@ impl Dataset {
     out
   }
 
-  /// Mid-price change over the horizon, in ticks.
+  /// Mid-price change over the primary horizon, in ticks.
   pub fn delta(&self, s: Sample) -> f64 {
-    let d = &self.eps[s.ep as usize];
-    d.mid[s.t as usize + self.horizon] - d.mid[s.t as usize]
+    self.delta_at(s, self.horizon)
   }
 
   /// Normalisation from the given episodes, using the stored per-episode sums (no feature
-  /// matrix needs to be in memory).
+  /// matrix needs to be in memory). A feature that is constant in these episodes (an empty
+  /// deep level, say) gets std 1, so a later non-zero value stays O(1) instead of exploding.
   pub fn fit_norm(&self, eps: &[usize]) -> Norm {
     let (mut sum, mut sq, mut n) = (vec![0f64; N_FEATURES], vec![0f64; N_FEATURES], 0f64);
     for &e in eps {
@@ -332,12 +359,25 @@ impl Dataset {
     }
     let n = n.max(1.0);
     let mean: Vec<f64> = sum.iter().map(|s| s / n).collect();
-    Norm {
+    let mut norm = Norm {
       std: (0..N_FEATURES)
-        .map(|f| ((sq[f] / n - mean[f] * mean[f]).max(0.0).sqrt().max(1e-6)) as f32)
+        .map(|f| {
+          let var = (sq[f] / n - mean[f] * mean[f]).max(0.0);
+          if var < 1e-12 {
+            1.0
+          } else {
+            var.sqrt() as f32
+          }
+        })
         .collect(),
       mean: mean.iter().map(|m| *m as f32).collect(),
+    };
+    // an ablated column is divided by a huge std, so the model sees ~0 for it everywhere
+    for &f in &self.ablate {
+      norm.mean[f] = 0.0;
+      norm.std[f] = 1e30;
     }
+    norm
   }
 
   /// Thresholds from training samples: `flat_frac` of moves fall in the flat class.
@@ -348,7 +388,7 @@ impl Dataset {
     let theta = if abs.is_empty() {
       0.0
     } else {
-      abs[((abs.len() - 1) as f64 * flat_frac).round() as usize]
+      abs[((abs.len() - 1) as f64 * flat_frac.clamp(0.0, 1.0)).round() as usize]
     };
     let n = deltas.len().max(1) as f64;
     let mean = deltas.iter().sum::<f64>() / n;
@@ -357,6 +397,73 @@ impl Dataset {
       theta,
       delta_std: var.sqrt().max(1e-6),
     }
+  }
+
+  /// Switch feature groups off for an ablation: `flow` (OFI, rolling sums, top-1/top-10
+  /// imbalance, time gap) and/or `relative` (causal per-episode z-scores) or `order`. Applied by
+  /// `fit_norm`, so it is saved with the run and reproduced by `probe`.
+  pub fn set_ablation(&mut self, groups: &[String]) -> Result<(), String> {
+    self.ablate.clear();
+    for g in groups {
+      match g.as_str() {
+        "flow" => self
+          .ablate
+          .extend(features::FLOW_START..features::REL_START),
+        "relative" => self
+          .ablate
+          .extend(features::REL_START..features::ORDER_START),
+        "order" => self.ablate.extend(features::ORDER_START..N_FEATURES),
+        other => {
+          return Err(format!(
+            "unknown feature group '{other}' (use flow, relative or order)"
+          ))
+        }
+      }
+    }
+    Ok(())
+  }
+
+  /// Extra regression horizons (steps) next to the primary one.
+  pub fn set_aux_horizons(&mut self, v: Vec<usize>) {
+    self.aux_horizons.clear();
+    for h in v {
+      if h > 0 && h != self.horizon && !self.aux_horizons.contains(&h) {
+        self.aux_horizons.push(h);
+      }
+    }
+  }
+
+  /// All horizons, the primary (used for the direction label) first.
+  pub fn horizons(&self) -> Vec<usize> {
+    std::iter::once(self.horizon)
+      .chain(self.aux_horizons.iter().copied())
+      .collect()
+  }
+
+  pub fn max_horizon(&self) -> usize {
+    self.horizons().into_iter().max().unwrap_or(1)
+  }
+
+  /// Mid-price change over `h` steps, in ticks.
+  pub fn delta_at(&self, s: Sample, h: usize) -> f64 {
+    let d = &self.eps[s.ep as usize];
+    d.mid[s.t as usize + h] - d.mid[s.t as usize]
+  }
+
+  /// Std of the raw move at each horizon (primary first).
+  pub fn fit_move_std(&self, train: &[Sample]) -> Vec<f64> {
+    self
+      .horizons()
+      .into_iter()
+      .map(|h| {
+        let n = train.len().max(1) as f64;
+        let v: Vec<f64> = train.iter().map(|s| self.delta_at(*s, h)).collect();
+        let mean = v.iter().sum::<f64>() / n;
+        (v.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / n)
+          .sqrt()
+          .max(1e-6)
+      })
+      .collect()
   }
 
   /// Host reference for a batch, laid out [batch, feature, time], normalised. Training uses
@@ -395,17 +502,81 @@ impl Dataset {
     out.extend((0..N_FEATURES).map(|f| (last[f] - norm.mean[f]) / norm.std[f]));
     out.extend(mean);
   }
+
+  /// Walk-forward needs the episode order to be time order. Names like ep-10 sorting before
+  /// ep-2 would silently shuffle the timeline, so refuse them. Names that are not ep-<number>
+  /// (dates, say) are trusted to sort correctly.
+  pub fn check_chronological(&self) -> Result<(), String> {
+    let num = |n: &str| n.strip_prefix("ep-")?.parse::<u64>().ok();
+    let ids: Option<Vec<u64>> = self.eps.iter().map(|e| num(&e.name)).collect();
+    if let Some(ids) = ids {
+      if ids.windows(2).any(|w| w[0] >= w[1]) {
+        return Err("episode names do not sort in time order (ep-10 before ep-2?): zero-pad the numbers, for example ep-0002".into());
+      }
+    }
+    Ok(())
+  }
+
+  /// The folds, oldest test block first. Errors say what does not fit.
+  pub fn walk_forward(&self, wf: &WalkForward) -> Result<Vec<Split>, String> {
+    let n = self.eps.len();
+    if wf.folds == 0 {
+      return Err("--walk-forward needs at least 1 fold".into());
+    }
+    let test = if wf.test > 0 {
+      wf.test
+    } else {
+      (n / wf.folds.saturating_mul(2).saturating_add(2)).max(1)
+    };
+    let val = if wf.val > 0 { wf.val } else { test };
+    let g = wf.embargo;
+    let tested = wf
+      .folds
+      .checked_mul(test)
+      .filter(|&t| t <= n)
+      .ok_or_else(|| {
+        format!(
+          "{} folds of {test} test episodes need more than the {n} episodes available",
+          wf.folds
+        )
+      })?;
+    let first_test = n - tested;
+    let need = val + 2 * g + MIN_TRAIN_EPISODES;
+    if first_test < need {
+      return Err(format!(
+        "not enough episodes: the first fold needs {need} before its test block ({MIN_TRAIN_EPISODES} train + {val} validation + 2 x {g} embargo) but only {first_test} remain after {tested} test episodes; lower --walk-forward, --wf-test, --wf-val or --wf-embargo, or generate more episodes"
+      ));
+    }
+    Ok(
+      (0..wf.folds)
+        .map(|i| {
+          let ts = first_test + i * test;
+          let ve = ts - g;
+          let vs = ve - val;
+          let tre = vs - g;
+          let trs = if wf.train_window > 0 {
+            tre.saturating_sub(wf.train_window)
+          } else {
+            0
+          };
+          Split {
+            train: (trs..tre).collect(),
+            val: (vs..ve).collect(),
+            test: (ts..ts + test).collect(),
+          }
+        })
+        .collect(),
+    )
+  }
 }
 
 /// Keep at most `max` samples, evenly spread.
-pub fn thin(mut v: Vec<Sample>, max: usize) -> Vec<Sample> {
+pub fn thin(v: Vec<Sample>, max: usize) -> Vec<Sample> {
   if v.len() <= max || max == 0 {
     return v;
   }
   let step = v.len() as f64 / max as f64;
-  let picked: Vec<Sample> = (0..max).map(|i| v[(i as f64 * step) as usize]).collect();
-  v.clear();
-  picked
+  (0..max).map(|i| v[(i as f64 * step) as usize]).collect()
 }
 
 #[cfg(test)]
@@ -430,9 +601,25 @@ mod tests {
   fn samples_respect_warmup_window_and_horizon() {
     let ds = Dataset::new(vec![episode((0..20).map(|i| i as f64).collect())], 5, 3);
     let s = ds.samples(&[0], 1);
-    assert_eq!(s.first().unwrap().t, 4); // window needs 5 rows
+    // the whole 5-row window must lie after the 2 warm-up rows: first t = 2 + 5 - 1
+    assert_eq!(s.first().unwrap().t, 6);
     assert_eq!(s.last().unwrap().t, 16); // 16 + 3 = 19 is the last step
     assert_eq!(ds.delta(s[0]), 3.0);
+  }
+
+  #[test]
+  fn every_horizon_needs_a_mid_price() {
+    let mut ds = Dataset::new(vec![episode((0..30).map(|i| i as f64).collect())], 3, 2);
+    ds.set_aux_horizons(vec![2, 8, 8, 0]); // the primary, a repeat and zero are ignored
+    assert_eq!(ds.horizons(), vec![2, 8]);
+    let s = ds.samples(&[0], 1);
+    assert_eq!(s.last().unwrap().t, 21); // 21 + 8 = 29
+    assert_eq!(ds.delta_at(s[0], 8), 8.0);
+    ds.eps[0].mid[20] = f64::NAN; // t = 12 would need mid[20] at the long horizon
+    assert!(ds
+      .samples(&[0], 1)
+      .iter()
+      .all(|x| x.t != 12 && x.t != 20 && x.t != 18));
   }
 
   #[test]
@@ -443,6 +630,7 @@ mod tests {
     let spec = ds.fit_labels(&s, 0.5);
     let flats = s.iter().filter(|x| spec.class(ds.delta(**x)) == 1).count();
     assert!(flats as f64 >= 0.5 * s.len() as f64 - 1.0);
+    ds.fit_labels(&s, 7.0); // an out-of-range fraction must not index past the end
   }
 
   #[test]
@@ -455,6 +643,14 @@ mod tests {
     let after = ds.fit_norm(&[0]);
     assert_eq!(before.mean, after.mean);
     assert_eq!(before.std, after.std);
+  }
+
+  #[test]
+  fn a_constant_feature_gets_unit_std() {
+    let ds = Dataset::new(vec![episode(vec![1.0; 10])], 1, 1); // all-zero features
+    let n = ds.fit_norm(&[0]);
+    assert!(n.std.iter().all(|s| *s == 1.0));
+    assert_eq!(ds.fit_norm(&[]).std[0], 1.0); // no episodes at all
   }
 
   #[test]
@@ -494,5 +690,96 @@ mod tests {
     );
     assert!(a.train.len() <= 3 && a.val.len() <= 3 && a.test.len() <= 3);
     assert!(a.train.iter().all(|e| sp.train.contains(e)));
+  }
+
+  fn ds_of(n: usize) -> Dataset {
+    Dataset::new((0..n).map(|_| episode(vec![1.0; 10])).collect(), 1, 1)
+  }
+
+  fn wf(folds: usize, test: usize, val: usize, embargo: usize, window: usize) -> WalkForward {
+    WalkForward {
+      folds,
+      test,
+      val,
+      embargo,
+      train_window: window,
+    }
+  }
+
+  #[test]
+  fn walk_forward_folds_follow_time_with_embargo_gaps() {
+    let f = ds_of(20).walk_forward(&wf(3, 2, 2, 1, 0)).unwrap();
+    assert_eq!(f.len(), 3);
+    assert_eq!(f[0].train, (0..10).collect::<Vec<_>>());
+    assert_eq!(f[0].val, vec![11, 12]);
+    assert_eq!(f[0].test, vec![14, 15]);
+    for s in &f {
+      assert!(s.train.last().unwrap() + 1 < s.val[0]); // at least the embargo between them
+      assert!(s.val.last().unwrap() + 1 < s.test[0]);
+    }
+    // the test blocks tile the end of the data without overlap
+    let all: Vec<usize> = f.iter().flat_map(|s| s.test.clone()).collect();
+    assert_eq!(all, (14..20).collect::<Vec<_>>());
+  }
+
+  #[test]
+  fn a_train_window_slides_instead_of_growing() {
+    let f = ds_of(20).walk_forward(&wf(3, 2, 2, 1, 4)).unwrap();
+    assert_eq!(f[0].train, vec![6, 7, 8, 9]);
+    assert_eq!(f[2].train, vec![10, 11, 12, 13]);
+  }
+
+  #[test]
+  fn walk_forward_sizes_itself_and_refuses_what_does_not_fit() {
+    let f = ds_of(40).walk_forward(&wf(5, 0, 0, 0, 0)).unwrap();
+    assert_eq!((f[0].test.len(), f[0].val.len()), (3, 3)); // 40 / (2 * 5 + 2)
+    assert!(ds_of(6).walk_forward(&wf(5, 0, 0, 0, 0)).is_err());
+    assert!(ds_of(20).walk_forward(&wf(3, 6, 6, 0, 0)).is_err());
+    assert!(ds_of(20).walk_forward(&wf(0, 0, 0, 0, 0)).is_err());
+  }
+
+  #[test]
+  fn names_that_do_not_sort_in_time_are_caught() {
+    let mut ds = ds_of(3);
+    let name = |ds: &mut Dataset, names: [&str; 3]| {
+      for (e, n) in ds.eps.iter_mut().zip(names) {
+        e.name = n.into();
+      }
+    };
+    name(&mut ds, ["ep-1", "ep-10", "ep-2"]);
+    assert!(ds.check_chronological().is_err());
+    name(&mut ds, ["ep-001", "ep-002", "ep-010"]);
+    assert!(ds.check_chronological().is_ok());
+    name(&mut ds, ["2026-01-05", "2026-01-06", "2026-01-07"]); // not ep-<number>: trusted
+    assert!(ds.check_chronological().is_ok());
+  }
+
+  #[test]
+  fn ablation_groups_cover_exactly_their_columns() {
+    let ablated = |groups: &[&str]| -> Vec<usize> {
+      let mut ds = Dataset::new(vec![episode(vec![1.0; 10])], 1, 1);
+      let g: Vec<String> = groups.iter().map(|s| s.to_string()).collect();
+      ds.set_ablation(&g).unwrap();
+      let n = ds.fit_norm(&[0]);
+      (0..N_FEATURES).filter(|&f| n.std[f] == 1e30).collect()
+    };
+    let r = |a: usize, b: usize| (a..b).collect::<Vec<_>>();
+    assert_eq!(
+      ablated(&["flow"]),
+      r(features::FLOW_START, features::REL_START)
+    );
+    assert_eq!(
+      ablated(&["relative"]),
+      r(features::REL_START, features::ORDER_START)
+    );
+    assert_eq!(ablated(&["order"]), r(features::ORDER_START, N_FEATURES));
+    assert_eq!(
+      ablated(&["flow", "relative", "order"]),
+      r(features::FLOW_START, N_FEATURES)
+    );
+    assert!(ablated(&[]).is_empty());
+    assert!(Dataset::new(vec![episode(vec![1.0; 10])], 1, 1)
+      .set_ablation(&["bogus".to_string()])
+      .is_err());
   }
 }

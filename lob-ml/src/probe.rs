@@ -9,10 +9,13 @@
 //! are surprisingly strong, so a trained encoder must beat this), and hand-made raw
 //! features (last row plus window mean). The value of training is the gain over both.
 
+use std::collections::BTreeMap;
+
 use crate::dataset::{thin, Dataset, LabelSpec, Norm, Sample, Split};
 use crate::features::N_FEATURES;
 use crate::gpu::{DeviceData, EVAL_BATCH};
 use crate::model::{to_vec, Encoder};
+use crate::rng::Rng;
 use burn::tensor::Device;
 use lob_proto::ModelKind;
 use serde::Serialize;
@@ -41,6 +44,8 @@ pub struct DirRow {
   pub acc_encoder: f64,
   pub acc_random: f64,
   pub acc_raw: f64,
+  pub acc_shuffled: f64,
+  pub acc_rotated: f64,
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
@@ -312,6 +317,65 @@ fn latent_probes(f: &Feats, split: &Split) -> Vec<ProbeRow> {
   rows
 }
 
+/// Permute the labels among the samples of each episode (class balance per episode is kept).
+fn shuffled_within_episode(tr: &[Sample], labels: &[usize], seed: u64) -> Vec<usize> {
+  let mut by: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+  for (i, s) in tr.iter().enumerate() {
+    by.entry(s.ep).or_default().push(i);
+  }
+  let mut rng = Rng::new(seed);
+  let mut out = labels.to_vec();
+  for idx in by.values() {
+    let mut l: Vec<usize> = idx.iter().map(|&i| labels[i]).collect();
+    rng.shuffle(&mut l);
+    for (&i, v) in idx.iter().zip(l) {
+      out[i] = v;
+    }
+  }
+  out
+}
+
+/// Rotate the labels inside each episode by half its samples. Class counts and the run
+/// structure of the labels are kept; only the pairing with the windows is broken.
+fn rotated_within_episode(tr: &[Sample], labels: &[usize]) -> Vec<usize> {
+  let mut by: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+  for (i, s) in tr.iter().enumerate() {
+    by.entry(s.ep).or_default().push(i);
+  }
+  let mut out = labels.to_vec();
+  for idx in by.values_mut() {
+    idx.sort_by_key(|&i| tr[i].t); // time order, whatever order the samples came in
+    let n = idx.len();
+    if n < 2 {
+      continue;
+    }
+    let shift = n / 2;
+    for (j, &i) in idx.iter().enumerate() {
+      out[i] = labels[idx[(j + shift) % n]];
+    }
+  }
+  out
+}
+
+fn one_hot(labels: &[usize]) -> Vec<f32> {
+  let mut y = vec![0f32; labels.len() * 3];
+  for (i, &c) in labels.iter().enumerate() {
+    y[i * 3 + c] = 1.0;
+  }
+  y
+}
+
+fn accuracy(r: &Ridge, x: &[f32], labels: &[usize]) -> f64 {
+  let p = r.predict(x, labels.len());
+  let hits = (0..labels.len())
+    .filter(|&i| {
+      let row = &p[i * 3..i * 3 + 3];
+      (0..3).max_by(|a, b| row[*a].total_cmp(&row[*b])).unwrap() == labels[i]
+    })
+    .count();
+  hits as f64 / labels.len() as f64
+}
+
 fn direction_probes(
   f: &Feats,
   split: &Split,
@@ -322,22 +386,19 @@ fn direction_probes(
   if tr.is_empty() {
     return vec![];
   }
-  let one_hot = |s: &[Sample]| -> Vec<f32> {
-    let mut y = vec![0f32; s.len() * 3];
-    for (i, x) in s.iter().enumerate() {
-      y[i * 3 + lab.class(f.ds.delta(*x))] = 1.0;
-    }
-    y
-  };
-  let ytr = one_hot(&tr);
-  // one fitted classifier per source, then every evaluation set
-  let fitted: Vec<Option<Ridge>> = SOURCES
+  let labels_tr: Vec<usize> = tr.iter().map(|x| lab.class(f.ds.delta(*x))).collect();
+  let ytr = one_hot(&labels_tr);
+  // features of the training samples, once per source (the controls reuse the encoder's)
+  let train_x: Vec<(Vec<f32>, usize)> = SOURCES.iter().map(|&s| f.get(s, &tr)).collect();
+  let fitted: Vec<Option<Ridge>> = train_x
     .iter()
-    .map(|&src| {
-      let (x, d) = f.get(src, &tr);
-      Ridge::fit(&x, &ytr, tr.len(), d, 3, 1e-2)
-    })
+    .map(|(x, d)| Ridge::fit(x, &ytr, tr.len(), *d, 3, 1e-2))
     .collect();
+  let control =
+    |ys: &[usize]| Ridge::fit(&train_x[0].0, &one_hot(ys), tr.len(), train_x[0].1, 3, 1e-2);
+  let shuffled_fit = control(&shuffled_within_episode(&tr, &labels_tr, 99));
+  let rotated_fit = control(&rotated_within_episode(&tr, &labels_tr));
+
   let mut rows = Vec::new();
   for (name, set) in sets {
     if set.is_empty() {
@@ -346,22 +407,16 @@ fn direction_probes(
     let labels: Vec<usize> = set.iter().map(|s| lab.class(f.ds.delta(*s))).collect();
     let mut counts = [0usize; 3];
     labels.iter().for_each(|&c| counts[c] += 1);
-    let accs: Vec<f64> = SOURCES
+    let set_x: Vec<(Vec<f32>, usize)> = SOURCES.iter().map(|&s| f.get(s, set)).collect();
+    let accs: Vec<f64> = fitted
       .iter()
-      .zip(&fitted)
-      .map(|(&src, r)| {
-        let Some(r) = r else { return f64::NAN };
-        let (x, _) = f.get(src, set);
-        let p = r.predict(&x, set.len());
-        let hits = (0..set.len())
-          .filter(|&i| {
-            let row = &p[i * 3..i * 3 + 3];
-            (0..3).max_by(|a, b| row[*a].total_cmp(&row[*b])).unwrap() == labels[i]
-          })
-          .count();
-        hits as f64 / set.len() as f64
-      })
+      .zip(&set_x)
+      .map(|(r, (x, _))| r.as_ref().map_or(f64::NAN, |r| accuracy(r, x, &labels)))
       .collect();
+    let score = |r: &Option<Ridge>| {
+      r.as_ref()
+        .map_or(f64::NAN, |r| accuracy(r, &set_x[0].0, &labels))
+    };
     rows.push(DirRow {
       eval_set: name.to_string(),
       n: set.len(),
@@ -369,6 +424,8 @@ fn direction_probes(
       acc_encoder: accs[0],
       acc_random: accs[1],
       acc_raw: accs[2],
+      acc_shuffled: score(&shuffled_fit),
+      acc_rotated: score(&rotated_fit),
     });
   }
   rows
@@ -406,37 +463,40 @@ pub fn run_suite(
 
 pub fn print_suite(s: &Suite) {
   if s.direction.is_empty() {
-    println!(
-      "
-direction probe: no samples"
-    );
+    println!("\ndirection probe: no samples");
   } else {
+    println!("\ndirection probe on frozen representations (accuracy):");
     println!(
-      "
-direction probe on frozen representations (accuracy):"
-    );
-    println!(
-      "{:<22} {:>7} {:>9} {:>9} {:>9} {:>9}",
-      "evaluated on", "n", "majority", "encoder", "random", "raw"
+      "{:<22} {:>7} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}",
+      "evaluated on", "n", "majority", "encoder", "random", "raw", "shuffled", "rotated"
     );
     for r in &s.direction {
       println!(
-        "{:<22} {:>7} {:>9.3} {:>9.3} {:>9.3} {:>9.3}",
-        r.eval_set, r.n, r.majority, r.acc_encoder, r.acc_random, r.acc_raw
+        "{:<22} {:>7} {:>9.3} {:>9.3} {:>9.3} {:>9.3} {:>9.3} {:>9.3}",
+        r.eval_set,
+        r.n,
+        r.majority,
+        r.acc_encoder,
+        r.acc_random,
+        r.acc_raw,
+        r.acc_shuffled,
+        r.acc_rotated
       );
+      for (what, acc) in [("shuffled", r.acc_shuffled), ("rotated", r.acc_rotated)] {
+        if acc > r.majority + 0.02 {
+          println!(
+                "  warning: the {what}-label control beats the majority rate on {}: check for leakage or an overfitting probe",
+                r.eval_set
+              );
+        }
+      }
     }
   }
   if s.latents.is_empty() {
-    println!(
-      "
-latent probes: no simulator model had hidden latents to probe"
-    );
+    println!("\nlatent probes: no simulator model had hidden latents to probe");
     return;
   }
-  println!(
-    "
-latent recovery (R-squared on held-out episodes):"
-  );
+  println!("\nlatent recovery (R-squared on held-out episodes):");
   println!(
     "{:<18} {:<12} {:>9} {:>9} {:>9}   fitted on",
     "model", "latent", "encoder", "random", "raw"
@@ -472,5 +532,61 @@ mod tests {
     let y = vec![1.0f32, 2.0, 3.0, 4.0];
     let p = vec![2.5f64; 4];
     assert!(r2(&y, &p, 4, 1)[0].abs() < 1e-12);
+  }
+
+  #[test]
+  fn shuffle_keeps_each_episodes_class_counts_but_moves_labels() {
+    let tr: Vec<Sample> = (0..40)
+      .map(|i| Sample {
+        ep: (i / 20) as u32,
+        t: i as u32,
+      })
+      .collect();
+    let labels: Vec<usize> = (0..40).map(|i| i % 3).collect();
+    let sh = shuffled_within_episode(&tr, &labels, 5);
+    assert_ne!(sh, labels);
+    for e in 0..2 {
+      let count = |v: &[usize], c| v[e * 20..(e + 1) * 20].iter().filter(|&&x| x == c).count();
+      for c in 0..3 {
+        assert_eq!(count(&sh, c), count(&labels, c));
+      }
+    }
+  }
+
+  #[test]
+  fn rotation_keeps_counts_and_run_structure_but_moves_labels() {
+    let tr: Vec<Sample> = (0..40)
+      .map(|i| Sample {
+        ep: (i / 20) as u32,
+        t: (i % 20) as u32,
+      })
+      .collect();
+    let labels: Vec<usize> = (0..40).map(|i| (i % 20 / 5) % 3).collect(); // runs of 5
+    let rot = rotated_within_episode(&tr, &labels);
+    assert_ne!(rot, labels);
+    for e in 0..2 {
+      let (a, b) = (&labels[e * 20..(e + 1) * 20], &rot[e * 20..(e + 1) * 20]);
+      for j in 0..20 {
+        assert_eq!(b[j], a[(j + 10) % 20]); // exact half-episode shift
+      }
+      let same = |v: &[usize]| v.windows(2).filter(|w| w[0] == w[1]).count() as i64;
+      assert!((same(a) - same(b)).abs() <= 1); // only the seam can differ
+    }
+  }
+
+  #[test]
+  fn rotation_uses_time_order_not_input_order() {
+    // the same samples listed backwards must give the same pairing of t -> label
+    let fwd: Vec<Sample> = (0..8).map(|t| Sample { ep: 0, t }).collect();
+    let rev: Vec<Sample> = fwd.iter().rev().copied().collect();
+    let lab_f: Vec<usize> = (0..8).map(|t| t % 3).collect();
+    let lab_r: Vec<usize> = rev.iter().map(|s| s.t as usize % 3).collect();
+    let (rf, rr) = (
+      rotated_within_episode(&fwd, &lab_f),
+      rotated_within_episode(&rev, &lab_r),
+    );
+    for (s, l) in rev.iter().zip(&rr) {
+      assert_eq!(*l, rf[s.t as usize]);
+    }
   }
 }

@@ -13,7 +13,7 @@ use lob_proto::ModelKind;
 use std::{fs, io, path::Path, time::UNIX_EPOCH};
 
 pub const FEATURE_VERSION: u32 = 1;
-pub const CACHE_FILE: &str = "features-v1.bin";
+pub const CACHE_FILE: &str = "features-v2.bin";
 const MAGIC: &[u8] = b"LOBF";
 
 pub fn fingerprint(dir: &Path, m: &Manifest) -> io::Result<Vec<u8>> {
@@ -44,8 +44,17 @@ pub fn store(dir: &Path, fp: &[u8], d: &EpisodeData) -> io::Result<()> {
   out.extend_from_slice(MAGIC);
   out.extend((fp.len() as u32).to_le_bytes());
   out.extend_from_slice(fp);
-  out.push(ModelKind::ALL.iter().position(|k| *k == d.kind).unwrap_or(0) as u8);
-  for v in [d.steps as u64, d.warmup_steps as u64, d.hidden_names.len() as u64] {
+  out.push(
+    ModelKind::ALL
+      .iter()
+      .position(|k| *k == d.kind)
+      .unwrap_or(0) as u8,
+  );
+  for v in [
+    d.steps as u64,
+    d.warmup_steps as u64,
+    d.hidden_names.len() as u64,
+  ] {
     out.extend(v.to_le_bytes());
   }
   for n in &d.hidden_names {
@@ -82,26 +91,68 @@ impl<'a> Cursor<'a> {
 
 /// The cached features, or None if there is no cache, it is stale, or it is damaged.
 pub fn load(dir: &Path, fp: &[u8], name: String) -> Option<EpisodeData> {
-  let bytes = fs::read(dir.join(CACHE_FILE)).ok()?;
+  load_checked(dir, fp, name).ok()
+}
+
+/// Like `load`, but says why a cache was rejected (for tests and debugging).
+pub fn load_checked(dir: &Path, fp: &[u8], name: String) -> Result<EpisodeData, String> {
+  let path = dir.join(CACHE_FILE);
+  let bytes = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
   let mut c = Cursor { b: &bytes, pos: 0 };
-  if c.take(4)? != MAGIC {
-    return None;
+  let bad = |what: &str| format!("damaged cache: {what}");
+  if c.take(4).ok_or_else(|| bad("no magic"))? != MAGIC {
+    return Err(bad("wrong magic"));
   }
-  let n = c.u32()? as usize;
-  if c.take(n)? != fp {
-    return None;
+  let n = c.u32().ok_or_else(|| bad("no fingerprint length"))? as usize;
+  if c.take(n).ok_or_else(|| bad("short fingerprint"))? != fp {
+    return Err("stale cache: fingerprint differs".into());
   }
-  let kind = *ModelKind::ALL.get(c.take(1)?[0] as usize)?;
-  let (steps, warmup_steps, n_hidden) = (c.u64()? as usize, c.u64()? as usize, c.u64()? as usize);
+  let kind_idx = c.take(1).ok_or_else(|| bad("no model kind"))?[0] as usize;
+  let kind = *ModelKind::ALL
+    .get(kind_idx)
+    .ok_or_else(|| bad("unknown model kind"))?;
+  let mut head = [0usize; 3];
+  for h in &mut head {
+    let v = c.u64().ok_or_else(|| bad("short header"))?;
+    *h = usize::try_from(v).map_err(|_| bad("header value too large"))?;
+  }
+  let [steps, warmup_steps, n_hidden] = head;
+  // every name costs at least its 4-byte length, so this bounds the allocation below
+  if n_hidden > (bytes.len() - c.pos) / 4 {
+    return Err(bad("hidden-name count exceeds the file"));
+  }
   let mut hidden_names = Vec::with_capacity(n_hidden);
   for _ in 0..n_hidden {
-    let len = c.u32()? as usize;
-    hidden_names.push(String::from_utf8(c.take(len)?.to_vec()).ok()?);
+    let len = c.u32().ok_or_else(|| bad("short name length"))? as usize;
+    let raw = c.take(len).ok_or_else(|| bad("short name"))?;
+    hidden_names.push(String::from_utf8(raw.to_vec()).map_err(|_| bad("name is not utf-8"))?);
   }
-  let feats = bytemuck::pod_collect_to_vec::<u8, f32>(c.take(steps * N_FEATURES * 4)?);
-  let mid = bytemuck::pod_collect_to_vec::<u8, f64>(c.take(steps * 8)?);
-  let hidden = bytemuck::pod_collect_to_vec::<u8, f32>(c.take(steps * n_hidden * 4)?);
-  Some(EpisodeData { name, kind, steps, warmup_steps, feats, mid, hidden_names, hidden })
+  let sizes = (
+    steps.checked_mul(N_FEATURES).and_then(|v| v.checked_mul(4)),
+    steps.checked_mul(8),
+    steps.checked_mul(n_hidden).and_then(|v| v.checked_mul(4)),
+  );
+  let (Some(fb), Some(mb), Some(hb)) = sizes else {
+    return Err(bad("sizes overflow"));
+  };
+  let feats =
+    bytemuck::pod_collect_to_vec::<u8, f32>(c.take(fb).ok_or_else(|| bad("short features"))?);
+  let mid = bytemuck::pod_collect_to_vec::<u8, f64>(c.take(mb).ok_or_else(|| bad("short mid"))?);
+  let hidden =
+    bytemuck::pod_collect_to_vec::<u8, f32>(c.take(hb).ok_or_else(|| bad("short hidden"))?);
+  if c.pos != bytes.len() {
+    return Err(bad(&format!("{} trailing bytes", bytes.len() - c.pos)));
+  }
+  Ok(EpisodeData {
+    name,
+    kind,
+    steps,
+    warmup_steps,
+    feats,
+    mid,
+    hidden_names,
+    hidden,
+  })
 }
 
 #[cfg(test)]
@@ -123,7 +174,7 @@ mod tests {
       hidden: vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
     };
     store(&dir, b"fingerprint-a", &d).unwrap();
-    let back = load(&dir, b"fingerprint-a", "ep-0".into()).unwrap();
+    let back = load_checked(&dir, b"fingerprint-a", "ep-0".into()).unwrap();
     assert_eq!(back.kind, d.kind);
     assert_eq!((back.steps, back.warmup_steps), (3, 1));
     assert_eq!(back.feats, d.feats);
@@ -132,6 +183,22 @@ mod tests {
     assert_eq!(back.hidden, d.hidden);
     // a different fingerprint (episode regenerated) must not match
     assert!(load(&dir, b"fingerprint-b", "ep-0".into()).is_none());
-    let _ = fs::remove_dir_all(dir);
+
+    // truncated, extended and absurd-size files are rejected without panicking
+    let path = dir.join(CACHE_FILE);
+    let good = fs::read(&path).unwrap();
+    fs::write(&path, &good[..good.len() - 1]).unwrap();
+    assert!(load(&dir, b"fingerprint-a", "ep-0".into()).is_none());
+    let mut longer = good.clone();
+    longer.push(0);
+    fs::write(&path, &longer).unwrap();
+    assert!(load(&dir, b"fingerprint-a", "ep-0".into()).is_none());
+    let mut huge = good.clone();
+    let steps_at = 4 + 4 + b"fingerprint-a".len() + 1; // magic, fp length, fp, kind
+    huge[steps_at..steps_at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+    fs::write(&path, &huge).unwrap();
+    assert!(load(&dir, b"fingerprint-a", "ep-0".into()).is_none());
+
+    let _ = fs::remove_dir_all(dir); // last: nothing may touch the directory after this
   }
 }

@@ -170,6 +170,18 @@ pub enum Pool {
   Last,
 }
 
+impl std::str::FromStr for Pool {
+  type Err = String;
+  fn from_str(s: &str) -> Result<Self, String> {
+    match s {
+      "mean_max" | "meanmax" => Ok(Self::MeanMax),
+      "mean" => Ok(Self::Mean),
+      "last" => Ok(Self::Last),
+      _ => Err(format!("unknown pool '{s}' (mean_max, mean or last)")),
+    }
+  }
+}
+
 impl Pool {
   pub fn code(self) -> usize {
     match self {
@@ -218,7 +230,7 @@ impl Default for ArchSpec {
   }
 }
 
-pub const PRESETS: [&str; 10] = [
+pub const PRESETS: [&str; 12] = [
   "cnn",
   "transformer",
   "tlob",
@@ -229,6 +241,8 @@ pub const PRESETS: [&str; 10] = [
   "mamba3",
   "mamba3-mimo",
   "bimamba3",
+  "mamba-last",
+  "mamba3-last",
 ];
 
 fn mamba3(rank: usize, bidirectional: bool) -> Vec<LayerSpec> {
@@ -272,6 +286,7 @@ pub fn preset(name: &str) -> Option<ArchSpec> {
     repeat,
   };
   let mut stem = Stem::Conv;
+  let mut pool = Pool::MeanMax;
   let (stem_kernel, layers) = match name {
     "cnn" => (
       5,
@@ -330,6 +345,15 @@ pub fn preset(name: &str) -> Option<ArchSpec> {
     ),
     "mamba3" => (1, mamba3(1, false)),
     "mamba3-mimo" => (1, mamba3(4, false)),
+    // causal models read the state at the newest step
+    "mamba-last" => {
+      pool = Pool::Last;
+      (1, vec![mamba(false, 4)])
+    }
+    "mamba3-last" => {
+      pool = Pool::Last;
+      (1, mamba3(1, false))
+    }
     "bimamba3" => (1, mamba3(1, true)),
     _ => return None,
   };
@@ -339,7 +363,7 @@ pub fn preset(name: &str) -> Option<ArchSpec> {
     embed: None,
     stem,
     stem_kernel,
-    pool: Pool::MeanMax,
+    pool,
     layers,
   })
 }
@@ -489,9 +513,10 @@ mod tests {
 
   #[test]
   fn presets_validate_and_round_trip() {
+    use crate::features::N_FEATURES;
     for name in PRESETS {
       let p = preset(name).unwrap();
-      p.validate(p.width(64, 47), 50).unwrap();
+      p.validate(p.width(64, N_FEATURES), 50).unwrap();
       let back: ArchSpec = toml::from_str(&toml::to_string_pretty(&p).unwrap()).unwrap();
       assert_eq!(back, p, "{name}");
     }

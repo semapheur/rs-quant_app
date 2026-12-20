@@ -2,25 +2,38 @@
 //! A plain training loop (Burn 0.22 custom-loop pattern, no `Learner`), so each step is
 //! visible and easy to swap for another objective; see `masked.rs` for self-supervision.
 //! Device handling, streaming and multi-GPU live in `engine.rs`; precision in `precision.rs`.
+//!
+//! Supervised targets: direction over the primary horizon (3 classes) plus one Huber
+//! regression head per horizon (primary + `--aux-horizons`), weighted 1.0, 0.5, 0.3, ...
+//! Evaluation reports rank IC per horizon with a bootstrap over episodes (`ic.rs`).
+//! `--init-from` starts the encoder from a masked-pretraining run; `--freeze-steps` trains
+//! only the heads for the first N steps.
 
-use crate::arch::ArchSpec;
 use crate::dataset::{thin, Dataset, LabelSpec, Norm, Sample, Split};
+use crate::edge::{self, Edge};
 use crate::engine::{parallel_loss, Feed, Runtime, StreamCfg};
-use crate::features::{IMBALANCE_IDX, N_FEATURES};
+use crate::features::{IMBALANCE_IDX, N_FEATURES, SPREAD_IDX};
 use crate::gpu::{DeviceData, EVAL_BATCH};
+use crate::ic::{self, Ic};
 use crate::model::{f32_tensor, scalar, to_vec, Encoder, MaskedNet, Net, NetCfg};
 use crate::precision::Precision;
 use crate::{probe, rng::Rng};
 use burn::{
   module::Module,
   nn::loss::CrossEntropyLoss,
-  optim::{AdamConfig, GradientsParams},
+  optim::{grad_clipping::GradientClippingConfig, AdamWConfig, GradientsParams},
   tensor::{Device, Int, Tensor, TensorData},
 };
-use burn_store::{BurnpackStore, ModuleSnapshot};
-use lob_proto::stats;
+use burn_store::{ApplyResult, BurnpackStore, ModuleSnapshot};
+use lob_proto::{stats, ModelKind};
 use serde::{Deserialize, Serialize};
-use std::{error::Error, f64::consts::PI, fs, path::Path, time::Instant};
+use std::{
+  error::Error,
+  f64::consts::PI,
+  fs,
+  path::{Path, PathBuf},
+  time::Instant,
+};
 
 pub struct TrainCfg {
   pub objective: String, // "supervised" or "masked"
@@ -31,7 +44,7 @@ pub struct TrainCfg {
   pub lr: f64,
   pub channels: usize,
   pub embed: usize,
-  pub arch: ArchSpec,
+  pub arch: crate::arch::ArchSpec,
   pub flat_frac: f64,
   pub reg_weight: f64,
   pub mask_ratio: f64,
@@ -40,7 +53,7 @@ pub struct TrainCfg {
   pub eval_every: usize,
   pub include_flagged: bool,
   pub precision: Precision,
-  /// multiplies the loss before the backward pass (Adam is insensitive to gradient scale)
+  /// multiplies the loss before the backward pass
   pub loss_scale: f32,
   pub gpus: usize,
   /// 0 = keep every training episode resident; otherwise stream pools of this many episodes
@@ -48,6 +61,16 @@ pub struct TrainCfg {
   pub pool_steps: usize,
   /// 0 = evaluate on every split episode; otherwise at most this many per part
   pub eval_episodes: usize,
+  /// Huber threshold, in units of the target's standard deviation
+  pub huber_delta: f64,
+  /// start the encoder from this masked-pretraining run directory
+  pub init_from: Option<PathBuf>,
+  /// with --init-from: steps during which only the heads are trained
+  pub freeze_steps: usize,
+  /// gradient-norm clip (0 = off)
+  pub clip: f32,
+  pub weight_decay: f32,
+  pub cost_ticks: f64,
 }
 
 /// Everything needed to rebuild a run: the network, the split and the normalisation.
@@ -58,6 +81,8 @@ pub struct RunInfo {
   pub net: NetCfg,
   pub window: usize,
   pub horizon: usize,
+  #[serde(default)]
+  pub aux_horizons: Vec<usize>,
   pub flat_frac: f64,
   pub include_flagged: bool,
   pub norm: Norm,
@@ -80,6 +105,8 @@ pub struct Prep {
   pub test: Vec<Sample>,
   pub norm: Norm,
   pub lab: LabelSpec,
+  /// std of the raw move at each horizon (primary first), to scale the regression targets
+  pub move_std: Vec<f64>,
 }
 
 /// The episodes evaluation runs on: the whole split, or a bounded random subset of each part
@@ -126,7 +153,11 @@ pub fn prepare(
   flat_frac: f64,
 ) -> Result<Prep, Box<dyn Error>> {
   let label_eps: Vec<usize> = if streaming {
-    split.train.iter().copied().take(128).collect()
+    let t = &split.train;
+    let step = (t.len() as f64 / 128.0).max(1.0);
+    (0..t.len().min(128))
+      .map(|i| t[(i as f64 * step) as usize])
+      .collect()
   } else {
     split.train.clone()
   };
@@ -137,21 +168,25 @@ pub fn prepare(
     return Err("a split has no valid samples: generate more or longer episodes".into());
   }
   let norm = ds.fit_norm(&split.train);
-  let lab = ds.fit_labels(&thin(train.clone(), 100_000), flat_frac);
+  let fit = thin(train.clone(), 100_000);
+  let lab = ds.fit_labels(&fit, flat_frac);
+  let move_std = ds.fit_move_std(&fit);
   println!(
-    "samples: {} {}, val {}, test {}; flat band +-{:.2} ticks over {} steps",
+    "samples: {} {}, val {}, test {}; flat band +-{:.2} ticks over {} steps; horizons {:?}",
     if streaming { "label-fit" } else { "train" },
     train.len(),
     val.len(),
     test.len(),
     lab.theta,
-    ds.horizon
+    ds.horizon,
+    ds.horizons()
   );
   Ok(Prep {
     val,
     test,
     norm,
     lab,
+    move_std,
   })
 }
 
@@ -159,18 +194,30 @@ pub fn names(ds: &Dataset, ids: &[usize]) -> Vec<String> {
   ids.iter().map(|&i| ds.eps[i].name.clone()).collect()
 }
 
-pub fn adam(p: Precision) -> AdamConfig {
-  let c = AdamConfig::new();
-  // in f16 the default epsilon (1e-8) underflows to zero, which turns zero-gradient updates into NaN
-  if p == Precision::F16 {
-    c.with_epsilon(1e-4)
-  } else {
-    c
+/// AdamW with decoupled weight decay, gradient-norm clipping and (in f16) a safe epsilon.
+/// The clip threshold is scaled with the loss, since the gradients are.
+pub fn adam(cfg: &TrainCfg) -> AdamWConfig {
+  let mut c = AdamWConfig::new().with_weight_decay(cfg.weight_decay);
+  if cfg.clip > 0.0 {
+    c = c.with_grad_clipping(Some(GradientClippingConfig::Norm(
+      cfg.clip * cfg.loss_scale,
+    )));
   }
+  // in f16 the default epsilon (1e-8) underflows to zero, which turns zero-gradient updates into NaN
+  if cfg.precision == Precision::F16 {
+    c = c.with_epsilon(1e-4);
+  }
+  c
 }
 
+/// Linear warmup (5% of the steps, at most 300), then cosine decay to 5% of the peak.
 pub fn lr_at(cfg: &TrainCfg, step: usize) -> f64 {
-  cfg.lr * (0.05 + 0.95 * 0.5 * (1.0 + (PI * step as f64 / cfg.steps as f64).cos()))
+  let warm = (cfg.steps / 20).clamp(1, 300);
+  if step <= warm {
+    return cfg.lr * step as f64 / warm as f64;
+  }
+  let p = (step - warm) as f64 / (cfg.steps - warm).max(1) as f64;
+  cfg.lr * (0.05 + 0.95 * 0.5 * (1.0 + (PI * p).cos()))
 }
 
 /// Write run.json and metrics.json.
@@ -191,6 +238,7 @@ pub fn save_run(
     net: net.clone(),
     window: ds.window,
     horizon: ds.horizon,
+    aux_horizons: ds.aux_horizons.clone(),
     flat_frac: cfg.flat_frac,
     include_flagged: cfg.include_flagged,
     norm: prep.norm.clone(),
@@ -252,9 +300,38 @@ pub fn check_finite(v: f32, cfg: &TrainCfg) -> Result<(), Box<dyn Error>> {
   .into())
 }
 
+/// Fail unless the file filled every tensor of the module and every stored tensor found a home.
+/// A silent partial load would leave random weights in a "trained" encoder.
+pub fn check_applied(what: &str, r: &ApplyResult) -> Result<(), Box<dyn Error>> {
+  let some = |v: Vec<String>| v.into_iter().take(5).collect::<Vec<_>>().join(", ");
+  if !r.is_success() || !r.missing.is_empty() || !r.unused.is_empty() {
+    return Err(
+      format!(
+        "{what} does not match this architecture: {} errors{}, {} tensors missing from the file [{}], {} in the file but unused [{}]",
+        r.errors.len(),
+        r.errors.first().map_or(String::new(), |e| format!(" (first: {e:?})")),
+        r.missing.len(),
+        some(r.missing.iter().map(|(p, _)| p.clone()).collect()),
+        r.unused.len(),
+        some(r.unused.clone()),
+      )
+      .into(),
+    );
+  }
+  Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // supervised baseline
 // ---------------------------------------------------------------------------
+
+/// Rank IC of the move heads for one simulator model.
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct KindIc {
+  pub kind: String,
+  pub n: usize,
+  pub ic: Vec<Ic>,
+}
 
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct Eval {
@@ -264,10 +341,20 @@ pub struct Eval {
   pub majority_accuracy: f64,
   /// accuracy of "up if the top-5 book imbalance is positive, down if negative"
   pub imbalance_rule_accuracy: f64,
-  /// correlation of the move estimate with the true (scaled) move
+  /// Pearson correlation of the primary move estimate with the true move
   pub move_corr: f64,
+  /// horizons (steps) of the move heads, primary first
+  pub horizons: Vec<usize>,
+  /// Spearman IC per horizon, with a bootstrap interval over episodes
+  pub ic: Vec<Ic>,
+  /// the same per simulator model (only those with enough samples)
+  pub ic_by_kind: Vec<KindIc>,
   /// confusion[true][predicted]: 0 = down, 1 = flat, 2 = up
   pub confusion: [[u64; 3]; 3],
+  /// mean bid-ask spread over the samples, in ticks; a market-order round trip costs about one
+  pub mean_spread_ticks: f64,
+  /// gross tick edge of each move head (decile long/short, see edge.rs), one per horizon
+  pub edge: Vec<Edge>,
 }
 
 fn int_tensor(data: Vec<i64>, device: &Device) -> Tensor<1, Int> {
@@ -275,6 +362,20 @@ fn int_tensor(data: Vec<i64>, device: &Device) -> Tensor<1, Int> {
   Tensor::from_data(TensorData::new(data, [n]), device)
 }
 
+/// Huber loss of a residual: quadratic inside `delta`, linear outside.
+fn huber<const D: usize>(r: Tensor<D>, delta: f32) -> Tensor<D> {
+  let a = r.abs();
+  let q = a.clone().clamp_max(delta);
+  q.clone().square().mul_scalar(0.5) + (a - q).mul_scalar(delta)
+}
+
+/// Loss weight of the i-th horizon: 1.0, 0.5, 0.3, 0.2, 0.1, ...
+fn horizon_weight(i: usize) -> f32 {
+  [1.0, 0.5, 0.3, 0.2, 0.1][i.min(4)]
+}
+
+/// `reps` = bootstrap replicates for the IC intervals (0 = point estimates only, for the
+/// periodic evaluations during training).
 pub fn evaluate(
   model: &Net,
   ds: &Dataset,
@@ -282,19 +383,33 @@ pub fn evaluate(
   samples: &[Sample],
   lab: &LabelSpec,
   device: &Device,
+  reps: usize,
 ) -> Eval {
+  let hs = ds.horizons();
+  let n_h = hs.len();
   let mut conf = [[0u64; 3]; 3];
-  let (mut imb_hits, mut pred_mv, mut true_mv) = (0usize, Vec::new(), Vec::new());
+  let mut imb_hits = 0usize;
+  let mut spread_sum = 0f64;
+  let mut pred: Vec<Vec<f64>> = vec![Vec::with_capacity(samples.len()); n_h];
+  let mut truth: Vec<Vec<f64>> = vec![Vec::with_capacity(samples.len()); n_h];
   for chunk in samples.chunks(EVAL_BATCH) {
     let (logits, mv) = model.forward(data.x(chunk, device));
     let (lg, mvv) = (to_vec(logits), to_vec(mv));
+    assert_eq!(
+      mvv.len(),
+      chunk.len() * n_h,
+      "model has {} move heads, dataset {n_h} horizons",
+      mvv.len() / chunk.len()
+    );
     for (i, s) in chunk.iter().enumerate() {
-      let delta = ds.delta(*s);
-      let y = lab.class(delta);
+      let y = lab.class(ds.delta(*s));
       let row = &lg[i * 3..i * 3 + 3];
       let p = (0..3).max_by(|a, c| row[*a].total_cmp(&row[*c])).unwrap();
       conf[y][p] += 1;
-      let imb = ds.eps[s.ep as usize].feats[s.t as usize * N_FEATURES + IMBALANCE_IDX];
+      let base = s.t as usize * N_FEATURES;
+      let feats = &ds.eps[s.ep as usize].feats;
+      let imb = feats[base + IMBALANCE_IDX];
+      spread_sum += feats[base + SPREAD_IDX] as f64 * 10.0; // the feature is spread / 10
       let ip = if imb > 0.0 {
         2
       } else if imb < 0.0 {
@@ -303,8 +418,10 @@ pub fn evaluate(
         1
       };
       imb_hits += (ip == y) as usize;
-      pred_mv.push(mvv[i] as f64);
-      true_mv.push(delta / lab.delta_std);
+      for (h, &hz) in hs.iter().enumerate() {
+        pred[h].push(mvv[i * n_h + h] as f64);
+        truth[h].push(ds.delta_at(*s, hz));
+      }
     }
   }
   let n = samples.len().max(1);
@@ -313,21 +430,169 @@ pub fn evaluate(
     .map(|c| conf[c].iter().sum::<u64>())
     .max()
     .unwrap_or(0);
+
+  let eps: Vec<u32> = samples.iter().map(|s| s.ep).collect();
+  let ic: Vec<Ic> = (0..n_h)
+    .map(|h| ic::rank_ic(&pred[h], &truth[h], &eps, reps, 7 + h as u64))
+    .collect();
+  let edge: Vec<Edge> = (0..n_h)
+    .map(|h| edge::decile_edge(&pred[h], &truth[h], &eps, reps, 27 + h as u64))
+    .collect();
+  let mut ic_by_kind = Vec::new();
+  for kind in ModelKind::ALL {
+    let idx: Vec<usize> = (0..samples.len())
+      .filter(|&i| ds.eps[samples[i].ep as usize].kind == kind)
+      .collect();
+    if idx.len() < 200 {
+      continue;
+    }
+    let sub_eps: Vec<u32> = idx.iter().map(|&i| eps[i]).collect();
+    let per_h = (0..n_h)
+      .map(|h| {
+        let p: Vec<f64> = idx.iter().map(|&i| pred[h][i]).collect();
+        let t: Vec<f64> = idx.iter().map(|&i| truth[h][i]).collect();
+        ic::rank_ic(&p, &t, &sub_eps, reps, 17 + h as u64)
+      })
+      .collect();
+    ic_by_kind.push(KindIc {
+      kind: kind.info().name.to_string(),
+      n: idx.len(),
+      ic: per_h,
+    });
+  }
+
   Eval {
     n: samples.len(),
     accuracy: hits as f64 / n as f64,
     majority_accuracy: majority as f64 / n as f64,
     imbalance_rule_accuracy: imb_hits as f64 / n as f64,
-    move_corr: stats::corr(&pred_mv, &true_mv).unwrap_or(0.0),
+    move_corr: stats::corr(&pred[0], &truth[0]).unwrap_or(0.0),
+    horizons: hs,
+    ic,
+    ic_by_kind,
     confusion: conf,
+    mean_spread_ticks: spread_sum / n as f64,
+    edge,
   }
 }
 
-fn print_eval(tag: &str, e: &Eval) {
+fn fmt_ic(hs: &[usize], ics: &[Ic]) -> String {
+  hs.iter()
+    .zip(ics)
+    .map(|(h, i)| {
+      if i.lo == i.hi {
+        format!("IC@{h} {:+.3}", i.ic)
+      } else {
+        format!("IC@{h} {:+.3} [{:+.3}, {:+.3}]", i.ic, i.lo, i.hi)
+      }
+    })
+    .collect::<Vec<_>>()
+    .join("  ")
+}
+
+/// Below this many episodes an interval over episodes says little.
+const MIN_EPISODES: usize = 20;
+
+fn print_edge(e: &Eval, cost: f64, table: bool) {
+  println!(
+    "    gross tick edge (long top decile, short bottom, mid to mid; mean spread {:.2} ticks):",
+    e.mean_spread_ticks
+  );
+  for (h, x) in e.horizons.iter().zip(&e.edge) {
+    if x.n == 0 {
+      println!("    edge@{h}: not computed (too few samples or tied predictions)");
+      continue;
+    }
+    let net = if cost > 0.0 {
+      format!(
+        ", net of {cost:.3}: {:+.3} (lower bound {:+.3})",
+        x.edge - cost,
+        x.lo - cost
+      )
+    } else {
+      String::new()
+    };
+    println!(
+      "    edge@{h} {:+.3} [{:+.3}, {:+.3}] ticks/trade{net}; positive in {}/{} episodes; monotonic {:+.2}",
+      x.edge, x.lo, x.hi, x.episodes_positive, x.episodes, x.monotonic
+    );
+    if table {
+      let m: Vec<String> = x.decile_mean.iter().map(|v| format!("{v:+.2}")).collect();
+      println!("      decile means (ticks, lowest first): {}", m.join(" "));
+    }
+  }
+}
+
+fn print_eval(tag: &str, e: &Eval, detail: bool, cost: f64) {
   println!(
     "{tag}: accuracy {:.3} (majority {:.3}, imbalance rule {:.3}), move corr {:.3}, n {}",
     e.accuracy, e.majority_accuracy, e.imbalance_rule_accuracy, e.move_corr, e.n
   );
+  println!("    {}", fmt_ic(&e.horizons, &e.ic));
+  if detail {
+    if let Some(i) = e.ic.first() {
+      println!(
+        "    (95% interval from a bootstrap over {} episodes)",
+        i.episodes
+      );
+      if i.episodes < MIN_EPISODES {
+        println!(
+          "    warning: only {} episodes; intervals over so few episodes are unreliable (aim for {MIN_EPISODES}+)",
+          i.episodes
+        );
+      }
+    }
+    print_edge(e, cost, true);
+    for k in &e.ic_by_kind {
+      println!(
+        "    {:<16} n {:>6}  {}",
+        k.kind,
+        k.n,
+        fmt_ic(&e.horizons, &k.ic)
+      );
+    }
+  }
+}
+
+/// Start the encoder from a masked-pretraining run. Refuses a run that saw this run's test
+/// episodes (even without labels, that would leak the test inputs into the representation).
+fn load_pretrained(
+  model: &mut Net,
+  dir: &Path,
+  net: &NetCfg,
+  ds: &Dataset,
+  split: &Split,
+  device: &Device,
+) -> Result<(), Box<dyn Error>> {
+  let info: RunInfo = serde_json::from_slice(&fs::read(dir.join("run.json"))?)?;
+  if info.objective != "masked" {
+    return Err(
+      format!(
+        "--init-from needs a masked run, {} is {}",
+        dir.display(),
+        info.objective
+      )
+      .into(),
+    );
+  }
+  let shape = |n: &NetCfg| serde_json::to_string(&(n.features, n.channels, n.embed, &n.arch));
+  if shape(&info.net)? != shape(net)? || info.window != ds.window {
+    return Err("the pretrained run has a different architecture, width or --window".into());
+  }
+  let seen: std::collections::HashSet<&String> = info.train.iter().chain(&info.val).collect();
+  if names(ds, &split.test).iter().any(|n| seen.contains(n)) {
+    return Err("the pretrained encoder was trained on episodes that are in this run's test set; use the same --seed/--holdout/data as the pretraining run".into());
+  }
+  if info.train != names(ds, &split.train) {
+    println!("warning: this run's training episodes differ from the pretraining run's");
+  }
+  let mut src = MaskedNet::new(net, device);
+  let path = dir.join("model.bpk");
+  let r = src.load_from(&mut BurnpackStore::from_file(&path))?;
+  check_applied(&path.display().to_string(), &r)?;
+  model.enc = src.enc;
+  println!("encoder initialised from {}", dir.display());
+  Ok(())
 }
 
 pub fn train(
@@ -341,12 +606,15 @@ pub fn train(
   let stream = stream_cfg(cfg);
   let view = eval_view(ds, split, cfg.eval_episodes, stream.is_some(), cfg.seed)?;
   let prep = prepare(ds, split, &view.split, stream.is_some(), cfg.flat_frac)?;
+  let hs = ds.horizons();
+  let n_h = hs.len();
   let net_cfg = NetCfg {
     features: N_FEATURES,
     channels: cfg.channels,
     embed: cfg.embed,
     arch: cfg.arch.clone(),
     window: ds.window,
+    n_moves: n_h,
   };
   let devices = &rt.train_devices;
   if cfg.batch < devices.len() {
@@ -366,13 +634,17 @@ pub fn train(
     cfg.arch.name,
     model.num_params()
   );
-  let mut optim = adam(cfg.precision).init();
+  if let Some(dir) = &cfg.init_from {
+    load_pretrained(&mut model, dir, &net_cfg, ds, split, &devices[0])?;
+  }
+  let mut optim = adam(cfg).init();
   let ces: Vec<CrossEntropyLoss> = devices
     .iter()
     .map(|d| CrossEntropyLoss::new(None, d))
     .collect();
   let mut rng = Rng::new(cfg.seed);
   let mut best: Option<(f64, Net)> = None;
+  let weights: Vec<f32> = (0..n_h).map(horizon_weight).collect();
 
   let mut feed = Feed::new(
     ds,
@@ -408,29 +680,38 @@ pub fn train(
           .collect(),
         dev,
       );
+      // one scaled regression target per horizon: [b, n_h]
       let target = f32_tensor(
         shard
           .iter()
-          .map(|s| (dsr.delta(*s) / prep.lab.delta_std).clamp(-5.0, 5.0) as f32)
+          .flat_map(|s| {
+            hs.iter()
+              .enumerate()
+              .map(|(k, &hz)| (dsr.delta_at(*s, hz) / prep.move_std[k]).clamp(-20.0, 20.0) as f32)
+              .collect::<Vec<_>>()
+          })
           .collect(),
-        [b, 1],
+        [b, n_h],
         dev,
       );
+      let w = f32_tensor(weights.clone(), [1, n_h], dev);
       let (logits, pred) = m.forward(feed.x(i, shard));
-      ces[i].forward(logits, y)
-        + (pred - target)
-          .square()
-          .mean()
-          .mul_scalar(cfg.reg_weight as f32)
+      let reg = (huber(pred - target, cfg.huber_delta as f32) * w).mean();
+      ces[i].forward(logits, y) + reg.mul_scalar(cfg.reg_weight as f32)
     });
     if step % 50 == 0 || step == 1 {
       // reading the loss synchronises with the devices, so this rate is trustworthy
       let v = scalar(loss.clone());
       check_finite(v, cfg)?;
       println!(
-        "step {step:>5}/{}  loss {v:.4}  lr {lr:.2e}  {:.0} samples/s",
+        "step {step:>5}/{}  loss {v:.4}  lr {lr:.2e}  {:.0} samples/s{}",
         cfg.steps,
-        seen as f64 / started.elapsed().as_secs_f64()
+        seen as f64 / started.elapsed().as_secs_f64(),
+        if step <= cfg.freeze_steps {
+          "  (encoder frozen)"
+        } else {
+          ""
+        }
       );
     }
     let scaled = if cfg.loss_scale == 1.0 {
@@ -438,7 +719,13 @@ pub fn train(
     } else {
       loss.mul_scalar(cfg.loss_scale)
     };
-    let grads = GradientsParams::from_grads(scaled.backward(), &model);
+    let mut raw = scaled.backward();
+    // frozen phase: take only the heads' gradients, so the optimiser leaves the encoder alone
+    let grads = if step <= cfg.freeze_steps {
+      GradientsParams::from_module(&mut raw, &model.heads)
+    } else {
+      GradientsParams::from_grads(raw, &model)
+    };
     if step == 1 {
       if grads.is_empty() {
         return Err("no gradients reached the model parameters".into());
@@ -458,8 +745,9 @@ pub fn train(
         &prep.val,
         &prep.lab,
         &rt.plain,
+        0,
       );
-      print_eval(&format!("  val @ {step}"), &v);
+      print_eval(&format!("  val @ {step}"), &v, false, cfg.cost_ticks);
       if best.as_ref().map_or(true, |(a, _)| v.accuracy > *a) {
         best = Some((v.accuracy, model.clone()));
       }
@@ -470,9 +758,13 @@ pub fn train(
     best.ok_or("no evaluation ran: raise --steps or lower --eval-every")?;
   let inference = best_model.valid();
   println!("\nbest validation accuracy {best_val:.3}");
-  let val = evaluate(&inference, ds, &data_eval, &prep.val, &prep.lab, &rt.plain);
-  let test = evaluate(&inference, ds, &data_eval, &prep.test, &prep.lab, &rt.plain);
-  print_eval("validation", &val);
+  let val = evaluate(
+    &inference, ds, &data_eval, &prep.val, &prep.lab, &rt.plain, 500,
+  );
+  let test = evaluate(
+    &inference, ds, &data_eval, &prep.test, &prep.lab, &rt.plain, 500,
+  );
+  print_eval("validation", &val, true, cfg.cost_ticks);
   print_eval(
     if cfg.holdout.is_some() {
       "test (held-out model)"
@@ -480,6 +772,8 @@ pub fn train(
       "test"
     },
     &test,
+    true,
+    cfg.cost_ticks,
   );
 
   let random = random_encoder(&net_cfg, &rt.plain, cfg.seed);
@@ -512,9 +806,13 @@ pub fn train(
       "objective": "supervised",
       "precision": cfg.precision.name(),
       "gpus": devices.len(),
+      "init_from": cfg.init_from.as_ref().map(|p| p.display().to_string()),
+      "freeze_steps": cfg.freeze_steps,
+      "horizons": ds.horizons(),
       "validation": val,
       "test": test,
       "suite": suite,
+      "cost_ticks": cfg.cost_ticks,
     }),
   )
 }
@@ -526,10 +824,26 @@ pub fn train(
 /// Re-run the frozen-representation evaluation on a saved run (either objective).
 pub fn probe_saved(run_dir: &Path, data_dir: &Path) -> Result<(), Box<dyn Error>> {
   let info: RunInfo = serde_json::from_slice(&fs::read(run_dir.join("run.json"))?)?;
+
+  // everything that can be checked without the data goes first, so a stale run fails fast
+  if info.net.features != N_FEATURES
+    || info.norm.mean.len() != N_FEATURES
+    || info.norm.std.len() != N_FEATURES
+  {
+    return Err(
+      format!(
+        "this run used {} features but this build has {N_FEATURES}; it cannot be probed",
+        info.net.features
+      )
+      .into(),
+    );
+  }
   let mut net = info.net.clone();
   if net.window == 0 {
-    net.window = info.window;
+    net.window = info.window; // runs saved before the window was part of the config
   }
+  net.arch.validate(net.width(), net.window)?;
+
   let rt = Runtime::new(1, info.precision, info.seed)?; // the saved weights are in this dtype
   let light = info.eval_episodes > 0;
   let mut ds = Dataset::load(
@@ -541,17 +855,36 @@ pub fn probe_saved(run_dir: &Path, data_dir: &Path) -> Result<(), Box<dyn Error>
     true,
     light,
   )?;
-  let ids = |names: &[String]| -> Vec<usize> {
+  ds.set_aux_horizons(info.aux_horizons.clone());
+
+  // every episode the run used must be present: a silently smaller split would make the
+  // numbers incomparable to the training run
+  let index: std::collections::HashMap<String, usize> = ds
+    .eps
+    .iter()
+    .enumerate()
+    .map(|(i, e)| (e.name.clone(), i))
+    .collect();
+  let ids = |names: &[String]| -> Result<Vec<usize>, String> {
     names
       .iter()
-      .filter_map(|n| ds.eps.iter().position(|e| &e.name == n))
+      .map(|n| {
+        index.get(n).copied().ok_or_else(|| {
+          format!(
+            "episode {n} from the run is not in {} (removed, flagged unhealthy, or a different data set?)",
+            data_dir.display()
+          )
+        })
+      })
       .collect()
   };
   let split = Split {
-    train: ids(&info.train),
-    val: ids(&info.val),
-    test: ids(&info.test),
+    train: ids(&info.train)?,
+    val: ids(&info.val)?,
+    test: ids(&info.test)?,
   };
+
+  // the same bounded subset as the training run's evaluation (same seed, same cap)
   let view_split = if info.eval_episodes > 0 {
     split.bounded(info.eval_episodes, info.seed)
   } else {
@@ -562,24 +895,33 @@ pub fn probe_saved(run_dir: &Path, data_dir: &Path) -> Result<(), Box<dyn Error>
   let prep = Prep {
     val: thin(ds.samples(&view_split.val, 2), 20_000),
     test: thin(ds.samples(&view_split.test, 2), 40_000),
-    norm: info.norm.clone(),
+    norm: info.norm.clone(), // includes any ablation, saved as mean 0 / std 1e30
     lab: info.labels,
+    move_std: Vec::new(), // only the training loss needs it
   };
+  if prep.val.is_empty() || prep.test.is_empty() {
+    return Err("a split has no valid samples in this data: was it regenerated?".into());
+  }
   let data = DeviceData::upload(&ds, &info.norm, &rt.plain, &view_ids);
+
   let store_path = run_dir.join("model.bpk");
+  let label = store_path.display().to_string();
   let encoder: Encoder = match info.objective.as_str() {
     "masked" => {
       let mut m = MaskedNet::new(&net, &rt.plain);
-      m.load_from(&mut BurnpackStore::from_file(store_path))?;
+      let r = m.load_from(&mut BurnpackStore::from_file(&store_path))?;
+      check_applied(&label, &r)?;
       m.enc
     }
     _ => {
       let mut m = Net::new(&net, &rt.plain);
-      m.load_from(&mut BurnpackStore::from_file(store_path))?;
+      let r = m.load_from(&mut BurnpackStore::from_file(&store_path))?;
+      check_applied(&label, &r)?;
       m.enc
     }
   };
-  let random = random_encoder(&net, &rt.plain, 1);
+  // the same seed as training used for its control, so the numbers reproduce
+  let random = random_encoder(&net, &rt.plain, info.seed);
   let sets = eval_sets(&prep, &info.holdout);
   let sets_ref: Vec<(&str, &[Sample])> = sets.iter().map(|(n, s)| (n.as_str(), *s)).collect();
   let suite = probe::run_suite(
@@ -590,7 +932,7 @@ pub fn probe_saved(run_dir: &Path, data_dir: &Path) -> Result<(), Box<dyn Error>
     &view_split,
     &prep.norm,
     &prep.lab,
-    info.net.embed,
+    net.embed,
     &rt.plain,
     &sets_ref,
   );
@@ -605,4 +947,86 @@ pub fn probe_saved(run_dir: &Path, data_dir: &Path) -> Result<(), Box<dyn Error>
   );
   probe::print_suite(&suite);
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::arch::preset;
+
+  fn cfg(channels: usize, arch: &str) -> NetCfg {
+    NetCfg {
+      features: N_FEATURES,
+      channels,
+      embed: 8,
+      arch: preset(arch).unwrap(),
+      window: 12,
+      n_moves: 1,
+    }
+  }
+
+  /// Load a saved model into a network of the same shape (must be accepted) and of other
+  /// shapes (must be refused). `--nocapture` shows whether burn itself errors or returns
+  /// an ApplyResult that only `check_applied` rejects.
+  #[test]
+  fn a_mismatched_checkpoint_is_refused_not_silently_ignored() {
+    let dev = Device::default();
+    let path = std::env::temp_dir().join(format!("lob-ml-load-{}.bpk", std::process::id()));
+    let _ = fs::remove_file(&path);
+    Net::new(&cfg(16, "cnn"), &dev)
+      .save_into(&mut BurnpackStore::from_file(&path))
+      .unwrap();
+
+    let mut same = Net::new(&cfg(16, "cnn"), &dev);
+    let r = same
+      .load_from(&mut BurnpackStore::from_file(&path))
+      .unwrap();
+    check_applied("same shape", &r).unwrap();
+
+    for (channels, arch) in [(24, "cnn"), (16, "mamba")] {
+      let mut other = Net::new(&cfg(channels, arch), &dev);
+      let outcome = match other.load_from(&mut BurnpackStore::from_file(&path)) {
+        Err(e) => {
+          eprintln!("{channels}/{arch}: burn itself refused: {e:?}");
+          Err(())
+        }
+        Ok(r) => match check_applied("other shape", &r) {
+          Err(e) => {
+            eprintln!("{channels}/{arch}: load_from returned Ok, check_applied refused: {e}");
+            Err(())
+          }
+          Ok(()) => Ok(()),
+        },
+      };
+      assert!(
+        outcome.is_err(),
+        "{channels}/{arch} was accepted: random weights would pass silently"
+      );
+    }
+    let _ = fs::remove_file(&path);
+  }
+
+  #[test]
+  fn different_layers_with_the_same_stem_are_refused() {
+    let dev = Device::default();
+    let path = std::env::temp_dir().join(format!("lob-ml-load2-{}.bpk", std::process::id()));
+    let _ = fs::remove_file(&path);
+    Net::new(&cfg(16, "mamba"), &dev)
+      .save_into(&mut BurnpackStore::from_file(&path))
+      .unwrap();
+    let mut other = Net::new(&cfg(16, "transformer"), &dev); // same stem width and kernel
+    let refused = match other.load_from(&mut BurnpackStore::from_file(&path)) {
+      Err(e) => {
+        eprintln!("burn itself refused: {e:?}");
+        true
+      }
+      Ok(r) => {
+        let e = check_applied("other layers", &r);
+        eprintln!("load_from returned Ok; check_applied: {e:?}");
+        e.is_err()
+      }
+    };
+    assert!(refused, "a checkpoint with different layers was accepted");
+    let _ = fs::remove_file(&path);
+  }
 }

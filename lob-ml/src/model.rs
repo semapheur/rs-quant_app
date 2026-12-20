@@ -32,6 +32,13 @@ pub struct NetCfg {
   /// steps per sample; feature attention and BiN are tied to it (0 in runs saved before it existed)
   #[serde(default)]
   pub window: usize,
+  /// move-regression heads: one per horizon (the primary first)
+  #[serde(default = "one")]
+  pub n_moves: usize,
+}
+
+fn one() -> usize {
+  1
 }
 
 impl NetCfg {
@@ -182,26 +189,45 @@ impl Encoder {
   }
 }
 
+/// The task heads, separate from the encoder so the encoder can be frozen (gradients taken
+/// from `Heads` only) while they warm up on a pretrained encoder.
+#[derive(Module, Debug)]
+pub struct Heads {
+  dir: Linear,
+  mv: Linear,
+}
+
+impl Heads {
+  pub fn new(cfg: &NetCfg, device: &Device) -> Self {
+    Self {
+      dir: LinearConfig::new(cfg.embed, 3).init(device),
+      mv: LinearConfig::new(cfg.embed, cfg.n_moves.max(1)).init(device),
+    }
+  }
+
+  /// (direction logits [b, 3], move estimates [b, n_moves])
+  pub fn forward(&self, e: Tensor<2>) -> (Tensor<2>, Tensor<2>) {
+    (self.dir.forward(e.clone()), self.mv.forward(e))
+  }
+}
+
 #[derive(Module, Debug)]
 pub struct Net {
   pub enc: Encoder,
-  dir: Linear,
-  mv: Linear,
+  pub heads: Heads,
 }
 
 impl Net {
   pub fn new(cfg: &NetCfg, device: &Device) -> Self {
     Self {
       enc: Encoder::new(cfg, device),
-      dir: LinearConfig::new(cfg.embed, 3).init(device),
-      mv: LinearConfig::new(cfg.embed, 1).init(device),
+      heads: Heads::new(cfg, device),
     }
   }
 
-  /// (direction logits [b, 3], move estimate [b, 1])
+  /// (direction logits [b, 3], move estimates [b, n_moves])
   pub fn forward(&self, x: Tensor<3>) -> (Tensor<2>, Tensor<2>) {
-    let e = self.enc.embed(x);
-    (self.dir.forward(e.clone()), self.mv.forward(e))
+    self.heads.forward(self.enc.embed(x))
   }
 }
 
@@ -259,6 +285,7 @@ mod tests {
         embed: 8,
         arch: preset(name).unwrap(),
         window: 12,
+        n_moves: 1,
       };
       cfg.arch.validate(cfg.width(), cfg.window).unwrap();
       let enc = Encoder::new(&cfg, &dev);
