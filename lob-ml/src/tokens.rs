@@ -4,6 +4,7 @@
 
 use crate::orders::{OrderTracker, OrderView};
 use lob_data::{kind, side, Rec};
+use std::{error::Error, fs, path::Path, time::Instant};
 
 pub const N_FIELDS: usize = 7;
 pub mod f {
@@ -220,6 +221,178 @@ impl Tokenizer {
       lvl_qty: lvl.1,
     })
   }
+}
+
+fn entropy(h: &[u64]) -> f64 {
+  let n: u64 = h.iter().sum();
+  h.iter()
+    .filter(|&&c| c > 0)
+    .map(|&c| {
+      let p = c as f64 / n as f64;
+      -p * p.log2()
+    })
+    .sum()
+}
+
+fn pct(v: &mut Vec<u64>, q: f64) -> u64 {
+  if v.is_empty() {
+    return 0;
+  }
+  v.sort_unstable();
+  v[((v.len() - 1) as f64 * q) as usize]
+}
+
+/// Bin usage, entropy, FIFO and error rates, raw percentiles, speed. Use it to refit the
+/// `dt` and `qty` quantisers and to check the TRADE field mapping before training anything.
+pub fn report(data: &Path, limit: usize) -> Result<(), Box<dyn Error>> {
+  let q = Quant::standard();
+  let mut dirs: Vec<_> = fs::read_dir(data)?
+    .filter_map(|e| e.ok().map(|e| e.path()))
+    .filter(|p| {
+      p.is_dir()
+        && p
+          .file_name()
+          .is_some_and(|n| n.to_string_lossy().starts_with("ep-"))
+    })
+    .collect();
+  dirs.sort();
+  dirs.truncate(limit);
+  let names = [
+    "dt",
+    "class",
+    "cont",
+    "level(add)",
+    "level(rank)",
+    "pos",
+    "full",
+    "qty",
+  ];
+  let sizes = [
+    q.dt.len(),
+    N_CLASS,
+    2,
+    q.n_add_level(),
+    q.rank.len(),
+    q.pos.len(),
+    2,
+    q.qty.len(),
+  ];
+  let mut hist: Vec<Vec<u64>> = sizes.iter().map(|&n| vec![0; n]).collect();
+  let (mut events, mut errors) = (0u64, 0u64);
+  let (mut trades, mut trades_front, mut cancels, mut cancels_front) = (0u64, 0u64, 0u64, 0u64);
+  let (mut partial, mut walks) = (0u64, 0u64);
+  let (mut dts, mut qtys): (Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new());
+  let mut first_errors: Vec<String> = Vec::new();
+  let started = Instant::now();
+  for d in &dirs {
+    let ep = lob_data::Episode::load(d)?;
+    let mut tk = Tokenizer::new(q.clone(), ep.manifest.start_mid);
+    let mut last = 0u64;
+    for r in &ep.events {
+      let dt = r.t_us.saturating_sub(last);
+      match tk.push(r) {
+        Err(e) => {
+          errors += 1;
+          if first_errors.len() < 5 {
+            first_errors.push(format!("{}: {e}", d.file_name().unwrap().to_string_lossy()));
+          }
+        }
+        Ok(t) => {
+          events += 1;
+          last = r.t_us;
+          let k = t.tok;
+          let class = k[f::CLASS];
+          hist[0][k[f::DT] as usize] += 1;
+          hist[1][class as usize] += 1;
+          if k[f::CONT] != NONE {
+            hist[2][k[f::CONT] as usize] += 1;
+          }
+          if class < 2 {
+            hist[3][k[f::LEVEL] as usize] += 1;
+            hist[7][k[f::QTY] as usize] += 1;
+            qtys.push(r.qty as u64);
+          } else {
+            hist[4][k[f::LEVEL] as usize] += 1;
+            hist[5][k[f::POS] as usize] += 1;
+            hist[6][k[f::FULL] as usize] += 1;
+            if k[f::QTY] != NONE {
+              hist[7][k[f::QTY] as usize] += 1;
+              partial += 1;
+            }
+            if class >= 4 {
+              trades += 1;
+              trades_front += (k[f::POS] == 0) as u64;
+              walks += (k[f::LEVEL] > 0) as u64;
+            } else {
+              cancels += 1;
+              cancels_front += (k[f::POS] == 0) as u64;
+            }
+          }
+          if events % 8 == 0 {
+            dts.push(dt);
+          }
+        }
+      }
+    }
+  }
+  let secs = started.elapsed().as_secs_f64();
+  println!(
+    "{} episodes, {events} events tokenised, {errors} rejected",
+    dirs.len()
+  );
+  for e in &first_errors {
+    println!("  error: {e}");
+  }
+  if errors > 0 {
+    println!("  rejected events usually mean the TRADE field mapping is wrong (id = taker, aux = maker) or ids are reused");
+  }
+  println!(
+    "\n{:<12} {:>9} {:>9} {:>9}",
+    "field", "bins used", "of", "entropy"
+  );
+  for i in 0..names.len() {
+    let used = hist[i].iter().filter(|&&c| c > 0).count();
+    println!(
+      "{:<12} {used:>9} {:>9} {:>8.2}b",
+      names[i],
+      sizes[i],
+      entropy(&hist[i])
+    );
+  }
+  let ratio = |a: u64, b: u64| 100.0 * a as f64 / b.max(1) as f64;
+  println!(
+    "\ntrades at the queue front (FIFO): {:.1}% of {trades}",
+    ratio(trades_front, trades)
+  );
+  println!(
+    "cancels at the queue front:       {:.1}% of {cancels}",
+    ratio(cancels_front, cancels)
+  );
+  println!(
+    "trades beyond the best level:     {:.1}%   partial cancels/fills with a size: {partial}",
+    ratio(walks, trades)
+  );
+  println!(
+    "dt (us)  p50 {}  p90 {}  p99 {}  p99.9 {}   | last dt bin holds {:.2}% of events",
+    pct(&mut dts, 0.5),
+    pct(&mut dts, 0.9),
+    pct(&mut dts, 0.99),
+    pct(&mut dts, 0.999),
+    ratio(*hist[0].last().unwrap(), events)
+  );
+  println!(
+    "add qty  p50 {}  p90 {}  p99 {}  p99.9 {}   | last qty bin holds {:.2}% of events",
+    pct(&mut qtys, 0.5),
+    pct(&mut qtys, 0.9),
+    pct(&mut qtys, 0.99),
+    pct(&mut qtys, 0.999),
+    ratio(*hist[7].last().unwrap(), events)
+  );
+  println!(
+    "speed: {:.2} M events/s (single thread, includes loading)",
+    events as f64 / secs / 1e6
+  );
+  Ok(())
 }
 
 #[cfg(test)]

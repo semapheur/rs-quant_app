@@ -132,6 +132,11 @@ pub(crate) fn scalars(m: &Value) -> BTreeMap<String, f64> {
     "test masked loss".into(),
     m["test_masked_loss"].as_f64(),
   );
+  put(
+    &mut o,
+    "test bits/event".into(),
+    m["test_event"]["bits_per_event"].as_f64(),
+  );
   if let Some(rows) = m["suite"]["direction"].as_array() {
     for r in rows {
       let set = r["eval_set"].as_str().unwrap_or("?");

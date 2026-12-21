@@ -958,6 +958,32 @@ pub fn probe_saved(run_dir: &Path, data_dir: &Path) -> Result<(), Box<dyn Error>
     lab: info.labels,
     move_std: Vec::new(), // only the training loss needs it
   };
+  if info.objective == "event" {
+    let ecfg: crate::event_net::EventCfg =
+      serde_json::from_slice(&fs::read(run_dir.join("event.json"))?)?;
+    let path = run_dir.join("model.bpk");
+    let mut m = crate::event_net::EventNet::new(&ecfg, &rt.plain);
+    let r = m.load_from(&mut BurnpackStore::from_file(&path))?;
+    check_applied(&path.display().to_string(), &r)?;
+    let view = EvalView {
+      split: view_split.clone(),
+      ids: view_ids.clone(),
+      max: info.eval_episodes,
+    };
+    let suite = crate::event_net::event_suite(
+      &ds,
+      &view,
+      &prep,
+      &ecfg,
+      &m.valid(),
+      &info.holdout,
+      info.seed,
+      &rt.plain,
+    )?;
+    println!("run: event objective, {}", info.precision.name());
+    probe::print_suite(&suite);
+    return Ok(());
+  }
   if prep.val.is_empty() || prep.test.is_empty() {
     return Err("a split has no valid samples in this data: was it regenerated?".into());
   }

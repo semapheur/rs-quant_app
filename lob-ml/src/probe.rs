@@ -211,28 +211,41 @@ pub fn embed_samples(
   out
 }
 
+/// Anything that turns grid samples (episode, step) into fixed-size representations.
+pub trait Embedder {
+  fn dim(&self) -> usize;
+  fn embed(&self, ds: &Dataset, samples: &[Sample]) -> Vec<f32>;
+}
+
+/// The grid encoders (supervised, masked, jepa): windows gathered from device-resident rows.
+pub struct GridEmbedder<'a> {
+  pub enc: &'a Encoder,
+  pub data: &'a DeviceData,
+  pub device: &'a Device,
+  pub dim: usize,
+}
+
+impl Embedder for GridEmbedder<'_> {
+  fn dim(&self) -> usize {
+    self.dim
+  }
+  fn embed(&self, _ds: &Dataset, samples: &[Sample]) -> Vec<f32> {
+    embed_samples(self.enc, self.data, samples, self.device)
+  }
+}
+
 struct Feats<'a> {
-  trained: &'a Encoder,
-  random: &'a Encoder,
+  trained: &'a dyn Embedder,
+  random: &'a dyn Embedder,
   ds: &'a Dataset,
-  data: &'a DeviceData,
   norm: &'a Norm,
-  device: &'a Device,
-  embed: usize,
 }
 
 impl Feats<'_> {
-  /// (row-major features, dimension) for the samples from one source
   fn get(&self, src: Src, samples: &[Sample]) -> (Vec<f32>, usize) {
     match src {
-      Src::Trained => (
-        embed_samples(self.trained, self.data, samples, self.device),
-        self.embed,
-      ),
-      Src::Random => (
-        embed_samples(self.random, self.data, samples, self.device),
-        self.embed,
-      ),
+      Src::Trained => (self.trained.embed(self.ds, samples), self.trained.dim()),
+      Src::Random => (self.random.embed(self.ds, samples), self.random.dim()),
       Src::Raw => {
         let mut v = Vec::with_capacity(samples.len() * 2 * N_FEATURES);
         for s in samples {
@@ -431,6 +444,27 @@ fn direction_probes(
   rows
 }
 
+pub fn run_suite_with(
+  trained: &dyn Embedder,
+  random: &dyn Embedder,
+  ds: &Dataset,
+  split: &Split,
+  norm: &Norm,
+  lab: &LabelSpec,
+  sets: &[(&str, &[Sample])],
+) -> Suite {
+  let f = Feats {
+    trained,
+    random,
+    ds,
+    norm,
+  };
+  Suite {
+    latents: latent_probes(&f, split),
+    direction: direction_probes(&f, split, lab, sets),
+  }
+}
+
 /// Evaluate a frozen `trained` encoder against an untrained `random` one and raw features.
 /// Both encoders must already be in inference mode, on a plain (non-autodiff) `device`.
 #[allow(clippy::too_many_arguments)]
@@ -446,19 +480,19 @@ pub fn run_suite(
   device: &Device,
   sets: &[(&str, &[Sample])],
 ) -> Suite {
-  let f = Feats {
-    trained,
-    random,
-    ds,
+  let t = GridEmbedder {
+    enc: trained,
     data,
-    norm,
     device,
-    embed,
+    dim: embed,
   };
-  Suite {
-    latents: latent_probes(&f, split),
-    direction: direction_probes(&f, split, lab, sets),
-  }
+  let r = GridEmbedder {
+    enc: random,
+    data,
+    device,
+    dim: embed,
+  };
+  run_suite_with(&t, &r, ds, split, norm, lab, sets)
 }
 
 pub fn print_suite(s: &Suite) {

@@ -18,13 +18,6 @@ use std::{
   path::{Path, PathBuf},
 };
 
-pub(crate) struct Run {
-  pub(crate) path: String,
-  pub(crate) info: RunInfo,
-  pub(crate) metrics: Value,
-  pub(crate) sc: BTreeMap<String, f64>,
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum Col {
   Params,
@@ -32,23 +25,31 @@ pub(crate) enum Col {
   Ic,
   Edge,
   Mask,
+  Bits,
   Probe,
   Latent,
   Time,
 }
 
+pub(crate) struct Run {
+  pub(crate) path: String,
+  pub(crate) info: RunInfo,
+  pub(crate) metrics: Value,
+  pub(crate) sc: BTreeMap<String, f64>,
+}
+
 impl Col {
-  pub(crate) const ALL: [Col; 8] = [
+  pub(crate) const ALL: [Col; 9] = [
     Col::Params,
     Col::Acc,
     Col::Ic,
     Col::Edge,
     Col::Mask,
+    Col::Bits,
     Col::Probe,
     Col::Latent,
     Col::Time,
   ];
-
   pub(crate) fn name(self) -> &'static str {
     match self {
       Col::Params => "params",
@@ -56,6 +57,7 @@ impl Col {
       Col::Ic => "ic",
       Col::Edge => "edge",
       Col::Mask => "mask",
+      Col::Bits => "bits",
       Col::Probe => "probe",
       Col::Latent => "latent",
       Col::Time => "time",
@@ -68,7 +70,7 @@ impl Col {
 
   /// smaller is better (for --sort)
   fn lower_is_better(self) -> bool {
-    matches!(self, Col::Params | Col::Mask | Col::Time)
+    matches!(self, Col::Params | Col::Mask | Col::Bits | Col::Time)
   }
 
   fn signed(self) -> bool {
@@ -89,6 +91,7 @@ impl Col {
       Col::Ic => r.sc.get(&format!("test IC@{h}")).copied(),
       Col::Edge => r.sc.get(&format!("test edge@{h}")).copied(),
       Col::Mask => r.sc.get("test masked loss").copied(),
+      Col::Bits => r.sc.get("test bits/event").copied(),
       Col::Probe => find("probe test", ": gain over random"),
       Col::Latent => r.sc.get("latent R2: mean gain over random").copied(),
       Col::Time => r.metrics["train_seconds"].as_f64(),
@@ -340,7 +343,7 @@ pub fn run(
 ) -> Result<(), Box<dyn Error>> {
   let sort_col = match sort {
     Some(s) => Some(Col::parse(s).ok_or_else(|| {
-      format!("unknown --sort '{s}' (acc, ic, edge, mask, probe, latent, params or time)")
+      format!("unknown --sort '{s}' (acc, ic, edge, mask, bits, probe, latent, params or time)")
     })?),
     None => None,
   };

@@ -244,3 +244,10 @@ profile-features limit="4" repeat="3":
 # The negatives ledger:  just ledger add "title" --why "reason" --runs runs/x   |   just ledger list --search mamba
 ledger *args:
   cargo run --profile {{profile}} -p lob-ml ${LOB_ML_FLAGS:-} -- ledger "$@"
+
+# Tokenizer diagnostic (run before training the event model)
+check-tokens:
+  cargo run --profile {{profile}} -p lob-ml ${LOB_ML_FLAGS:-} -- tokens {{data}}
+
+train-event:
+  cargo run --profile {{profile}} -p lob-ml ${LOB_ML_FLAGS:-} -- train {{data}} --objective event --arch mamba3 --out {{runs}}/event {{train_args}}

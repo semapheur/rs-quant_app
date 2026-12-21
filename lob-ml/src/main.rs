@@ -138,6 +138,12 @@ enum Cmd {
     #[arg(long, default_value_t = 3)]
     repeat: usize,
   },
+  /// Tokenizer diagnostic: bin usage, entropies, FIFO check, rejected events
+  Tokens {
+    data: PathBuf,
+    #[arg(long, default_value_t = 8)]
+    limit: usize,
+  },
 }
 
 #[derive(Subcommand)]
@@ -371,6 +377,7 @@ fn main() {
       limit,
       repeat,
     } => profile::run(&data, limit, repeat),
+    Cmd::Tokens { data, limit } => tokens::report(&data, limit),
   };
   if let Err(e) = result {
     eprintln!("error: {e}");

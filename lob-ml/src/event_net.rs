@@ -10,15 +10,23 @@
 
 use crate::arch::{ArchSpec, LayerSpec};
 use crate::blocks::Block;
-use crate::dataset::{Dataset, Split};
+use crate::dataset::{Dataset, Sample, Split};
 use crate::engine::Runtime;
 use crate::feature::SwigluBlock;
-use crate::model::{f32_tensor, scalar, to_vec};
+use crate::features::N_FEATURES;
+use crate::model::{f32_tensor, scalar, to_vec, NetCfg};
 use crate::orders::OrderTracker;
 use crate::rng::Rng;
 use crate::ssd::{SsdBlock, SsdOpts};
 use crate::tokens::{f, Quant, Tokenizer, NONE, N_CLASS, N_FIELDS};
-use crate::train::{adam, check_finite, lr_at, TrainCfg};
+use crate::train::{
+  adam, check_applied, check_finite, eval_sets, eval_view, lr_at, prepare, save_run, EvalView,
+  Prep, TrainCfg,
+};
+use crate::{
+  meta::Fnv,
+  probe::{self, Embedder, Suite},
+};
 use burn::{
   module::Module,
   nn::{Embedding, EmbeddingConfig, LayerNorm, LayerNormConfig, Linear, LinearConfig},
@@ -29,6 +37,7 @@ use burn::{
   },
 };
 use burn_store::{BurnpackStore, ModuleSnapshot};
+use lob_data::Manifest;
 use lob_data::{side, BookReplay, Episode};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -60,6 +69,441 @@ const COL_FIELD: [usize; N_COLS] = [
   f::QTY,
 ];
 const LN2: f32 = std::f32::consts::LN_2;
+
+// ------------------------------------------------------------------ cache
+
+const EV_CACHE: &str = "events-v1.bin";
+const EV_MAGIC: &[u8] = b"LOBE";
+/// bump when `snapshot` or the tokenizer changes meaning
+const EVENT_FEATURE_VERSION: u64 = 1;
+
+fn ev_fingerprint(dir: &Path, m: &Manifest, q: &Quant) -> std::io::Result<Vec<u8>> {
+  let mut fp = crate::cache::fingerprint(dir, m)?;
+  let mut h = Fnv::new();
+  h.bytes(format!("{q:?}").as_bytes());
+  h.u64(EVENT_FEATURE_VERSION);
+  h.u64(CTX_DIM as u64);
+  h.u64(N_FIELDS as u64);
+  fp.extend(h.hex().into_bytes());
+  Ok(fp)
+}
+
+const EV_BYTES: usize = 2 * N_FIELDS + 8 + CTX_DIM;
+
+fn ev_store(dir: &Path, fp: &[u8], e: &EpisodeEvents) -> std::io::Result<()> {
+  let mut o = Vec::with_capacity(e.ev.len() * EV_BYTES + e.grid_end.len() * 4 + fp.len() + 64);
+  o.extend_from_slice(EV_MAGIC);
+  o.extend((fp.len() as u32).to_le_bytes());
+  o.extend_from_slice(fp);
+  for v in [
+    e.first_scored as u64,
+    e.ev.len() as u64,
+    e.grid_end.len() as u64,
+  ] {
+    o.extend(v.to_le_bytes());
+  }
+  for s in &e.ev {
+    for t in s.tok {
+      o.extend(t.to_le_bytes());
+    }
+    o.extend(s.lvl_n.to_le_bytes());
+    o.extend(s.lvl_qty.to_le_bytes());
+    o.extend_from_slice(&s.ctx);
+  }
+  for g in &e.grid_end {
+    o.extend(g.to_le_bytes());
+  }
+  let tmp = dir.join(format!("events.{}.tmp", std::process::id()));
+  fs::write(&tmp, &o)?;
+  fs::rename(tmp, dir.join(EV_CACHE))
+}
+
+struct Rd<'a> {
+  b: &'a [u8],
+  p: usize,
+}
+
+impl<'a> Rd<'a> {
+  fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+    let s = self.b.get(self.p..self.p.checked_add(n)?)?;
+    self.p += n;
+    Some(s)
+  }
+  fn u64(&mut self) -> Option<u64> {
+    Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+  }
+}
+
+/// None if there is no cache, it is stale (fingerprint differs) or damaged.
+fn ev_load(dir: &Path, fp: &[u8]) -> Option<EpisodeEvents> {
+  let bytes = fs::read(dir.join(EV_CACHE)).ok()?;
+  let mut r = Rd { b: &bytes, p: 0 };
+  if r.take(4)? != EV_MAGIC {
+    return None;
+  }
+  let n = u32::from_le_bytes(r.take(4)?.try_into().ok()?) as usize;
+  if r.take(n)? != fp {
+    return None;
+  }
+  let first_scored = usize::try_from(r.u64()?).ok()?;
+  let ne = usize::try_from(r.u64()?).ok()?;
+  let ng = usize::try_from(r.u64()?).ok()?;
+  let body = r.take(ne.checked_mul(EV_BYTES)?)?;
+  let grid = r.take(ng.checked_mul(4)?)?;
+  if r.p != bytes.len() || first_scored > ne {
+    return None;
+  }
+  let ev = body
+    .chunks_exact(EV_BYTES)
+    .map(|c| {
+      let mut tok = [0u16; N_FIELDS];
+      for (i, t) in tok.iter_mut().enumerate() {
+        *t = u16::from_le_bytes([c[2 * i], c[2 * i + 1]]);
+      }
+      let o = 2 * N_FIELDS;
+      let mut ctx = [0u8; CTX_DIM];
+      ctx.copy_from_slice(&c[o + 8..]);
+      StoredEvent {
+        tok,
+        lvl_n: u32::from_le_bytes(c[o..o + 4].try_into().unwrap()),
+        lvl_qty: u32::from_le_bytes(c[o + 4..o + 8].try_into().unwrap()),
+        ctx,
+      }
+    })
+    .collect();
+  let grid_end = grid
+    .chunks_exact(4)
+    .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+    .collect();
+  Some(EpisodeEvents {
+    ev,
+    first_scored,
+    grid_end,
+  })
+}
+
+fn build_episode_cached(dir: &Path, name: &str, q: &Quant) -> Result<EpisodeEvents, String> {
+  let m = lob_data::read_manifest(dir).map_err(|e| format!("{name}: {e}"))?;
+  let fp = ev_fingerprint(dir, &m, q).map_err(|e| format!("{name}: {e}"))?;
+  if let Some(hit) = ev_load(dir, &fp) {
+    return Ok(hit);
+  }
+  let built = build_episode(dir, name, q)?;
+  let _ = ev_store(dir, &fp, &built); // a failed cache write is not an error
+  Ok(built)
+}
+
+/// Tokenised episodes, indexed by their position in the dataset (None = not asked for).
+fn tokenise_ids(
+  ds: &Dataset,
+  ids: &[usize],
+  q: &Quant,
+) -> Result<Vec<Option<EpisodeEvents>>, String> {
+  let mut ids = ids.to_vec();
+  ids.sort_unstable();
+  ids.dedup();
+  let built: Result<Vec<(usize, EpisodeEvents)>, String> = ids
+    .par_iter()
+    .map(|&i| build_episode_cached(ds.dir(i), &ds.eps[i].name, q).map(|e| (i, e)))
+    .collect();
+  let mut out: Vec<Option<EpisodeEvents>> = (0..ds.eps.len()).map(|_| None).collect();
+  for (i, e) in built? {
+    out[i] = Some(e);
+  }
+  Ok(out)
+}
+
+/// Training episodes: long enough for a window, with something to score after the warm-up.
+fn episodes_for(
+  ds: &Dataset,
+  ids: &[usize],
+  q: &Quant,
+  t: usize,
+) -> Result<Vec<EpisodeEvents>, String> {
+  Ok(
+    tokenise_ids(ds, ids, q)?
+      .into_iter()
+      .flatten()
+      .filter(|e| e.ev.len() > t && e.first_scored < e.ev.len())
+      .collect(),
+  )
+}
+
+// ------------------------------------------------------------------ probe bridge
+
+pub struct EventEmbedder<'a> {
+  net: &'a EventNet,
+  eps: &'a [Option<EpisodeEvents>],
+  t: usize,
+  vocab: &'a Vocab,
+  dev: &'a Device,
+  d: usize,
+}
+
+impl<'a> EventEmbedder<'a> {
+  /// `net` must be in inference mode (`.valid()`), on `dev`.
+  pub fn new(
+    net: &'a EventNet,
+    eps: &'a [Option<EpisodeEvents>],
+    cfg: &'a EventCfg,
+    dev: &'a Device,
+  ) -> Result<Self, String> {
+    if let Some(e) = eps.iter().flatten().find(|e| e.ev.len() < cfg.window) {
+      return Err(format!(
+        "an episode has only {} events, fewer than the window of {}",
+        e.ev.len(),
+        cfg.window
+      ));
+    }
+    Ok(Self {
+      net,
+      eps,
+      t: cfg.window,
+      vocab: &cfg.vocab,
+      dev,
+      d: cfg.d_model,
+    })
+  }
+}
+
+impl Embedder for EventEmbedder<'_> {
+  fn dim(&self) -> usize {
+    2 * self.d
+  }
+
+  /// The T events up to the grid time of each sample: last state and mean state.
+  fn embed(&self, _ds: &Dataset, samples: &[Sample]) -> Vec<f32> {
+    let (t, d) = (self.t, self.d);
+    let mut out = Vec::with_capacity(samples.len() * 2 * d);
+    for chunk in samples.chunks(16) {
+      let (mut tok, mut ctx) = (Vec::new(), Vec::new());
+      for s in chunk {
+        let e = self.eps[s.ep as usize]
+          .as_ref()
+          .expect("episode was not tokenised");
+        let end = e.grid_end[s.t as usize] as usize;
+        // clamping the window forward would show the model events from AFTER the sample
+        assert!(
+          end >= t,
+          "sample at step {} has only {end} events before it",
+          s.t
+        );
+        for ev in &e.ev[end - t..end] {
+          let h = to_host(ev);
+          tok.extend((0..N_FIELDS).map(|fl| self.vocab.input_index(&h.tok, fl)));
+          ctx.extend_from_slice(&h.ctx);
+        }
+      }
+      let b = chunk.len();
+      let tok = Tensor::<3, Int>::from_data(TensorData::new(tok, [b, t, N_FIELDS]), self.dev);
+      let s = self
+        .net
+        .enc
+        .forward(tok, f32_tensor(ctx, [b, t, CTX_DIM], self.dev));
+      let last = s.clone().narrow(1, t - 1, 1).reshape([b, d]);
+      let mean = s.mean_dim(1).reshape([b, d]);
+      out.extend(to_vec(Tensor::cat(vec![last, mean], 1)));
+    }
+    out
+  }
+}
+
+/// The latent and direction probes for an event model (trained against an untrained one and the
+/// raw-feature control), on the same grid samples as the other objectives.
+#[allow(clippy::too_many_arguments)]
+pub fn event_suite(
+  ds: &Dataset,
+  view: &EvalView,
+  prep: &Prep,
+  ecfg: &EventCfg,
+  trained: &EventNet,
+  holdout: &Option<String>,
+  seed: u64,
+  plain: &Device,
+) -> Result<Suite, Box<dyn Error>> {
+  let eps = tokenise_ids(ds, &view.ids, &Quant::standard())?;
+  plain.seed(seed.wrapping_add(0x5EED));
+  let random = EventNet::new(ecfg, plain).valid();
+  let a = EventEmbedder::new(trained, &eps, ecfg, plain)?;
+  let r = EventEmbedder::new(&random, &eps, ecfg, plain)?;
+  let sets = eval_sets(prep, holdout);
+  let sets_ref: Vec<(&str, &[Sample])> = sets.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+  Ok(probe::run_suite_with(
+    &a,
+    &r,
+    ds,
+    &view.split,
+    &prep.norm,
+    &prep.lab,
+    &sets_ref,
+  ))
+}
+
+pub fn train_event(
+  ds: &mut Dataset,
+  split: &Split,
+  cfg: &TrainCfg,
+  out: &Path,
+) -> Result<(), Box<dyn Error>> {
+  if cfg.gpus > 1 {
+    return Err("--gpus above 1 is not supported for the event objective yet".into());
+  }
+  let t = cfg.event_window;
+  let burn = (t / 8).clamp(1, 64);
+  let quant = Quant::standard();
+  let vocab = Vocab::from_quant(&quant);
+  let ecfg = EventCfg {
+    arch: cfg.arch.clone(),
+    d_model: cfg.channels,
+    window: t,
+    vocab: vocab.clone(),
+  };
+  ecfg.validate()?; // before the (slow) tokenisation
+  fs::create_dir_all(out)?;
+  let rt = Runtime::new(cfg.gpus, cfg.precision, cfg.seed)?; // before any tensor exists
+
+  let started = Instant::now();
+  let (train, val, test) = {
+    let d: &Dataset = ds;
+    (
+      episodes_for(d, &split.train, &quant, t)?,
+      episodes_for(d, &split.val, &quant, t)?,
+      episodes_for(d, &split.test, &quant, t)?,
+    )
+  };
+  if train.is_empty() || val.is_empty() || test.is_empty() {
+    return Err(format!(
+      "a split has no episode with more than {t} events: lower --event-window or generate longer episodes"
+    )
+    .into());
+  }
+  let n_events: usize = train.iter().map(|e| e.ev.len()).sum();
+  println!(
+    "tokenised {} train / {} val / {} test episodes in {:.1}s; {n_events} training events",
+    train.len(),
+    val.len(),
+    test.len(),
+    started.elapsed().as_secs_f64()
+  );
+
+  let devices = &rt.train_devices;
+  let mut net = EventNet::new(&ecfg, &devices[0]);
+  println!(
+    "event model {}: {} parameters, window {t} events, burn-in {burn}",
+    cfg.arch.name,
+    net.num_params()
+  );
+  let mut optim = adam(cfg).init();
+  let mut rng = Rng::new(cfg.seed);
+
+  let mut marg = Marginal::new(&vocab);
+  let mut mrng = Rng::new(cfg.seed ^ 0xA11);
+  for _ in 0..64 {
+    let ws = sample_windows(&mut mrng, &train, cfg.batch, t, burn);
+    marg.add(&host_batch(&train, &ws, t, &vocab));
+  }
+  let val_ws = eval_windows(&val, t, burn, 256);
+  let test_ws = eval_windows(&test, t, burn, 256);
+
+  let mut best: Option<(f64, EventNet)> = None;
+  let (started, mut seen) = (Instant::now(), 0usize);
+  for step in 1..=cfg.steps {
+    let lr = lr_at(cfg, step);
+    let ws = sample_windows(&mut rng, &train, cfg.batch, t, burn);
+    seen += ws.len() * t;
+    let h = host_batch(&train, &ws, t, &vocab);
+    let loss = net.nll(&h.to_device(&devices[0])).loss();
+    if step % 50 == 0 || step == 1 {
+      let v = scalar(loss.clone());
+      check_finite(v, cfg)?;
+      println!(
+        "step {step:>5}/{}  bits/event {v:.4}  lr {lr:.2e}  {:.0} events/s",
+        cfg.steps,
+        seen as f64 / started.elapsed().as_secs_f64()
+      );
+    }
+    let scaled = if cfg.loss_scale == 1.0 {
+      loss
+    } else {
+      loss.mul_scalar(cfg.loss_scale)
+    };
+    let grads = GradientsParams::from_grads(scaled.backward(), &net);
+    if step == 1 && grads.is_empty() {
+      return Err("no gradients reached the model parameters".into());
+    }
+    net = optim.step(lr, net, grads);
+
+    if step % cfg.eval_every == 0 || step == cfg.steps {
+      let r = evaluate(&net.valid(), &val, &val_ws, t, &vocab, &marg, &rt.plain);
+      let bpe = r.bits_per_event();
+      println!(
+        "  val @ {step}: {bpe:.4} bits/event (marginal {:.4})",
+        r.marg.iter().sum::<f64>() / r.events.max(1.0)
+      );
+      if best.as_ref().map_or(true, |(b, _)| bpe < *b) {
+        best = Some((bpe, net.clone()));
+      }
+    }
+  }
+
+  let (best_val, best_net) =
+    best.ok_or("no evaluation ran: raise --steps or lower --eval-every")?;
+  let inference = best_net.valid();
+  let val_r = evaluate(&inference, &val, &val_ws, t, &vocab, &marg, &rt.plain);
+  let test_r = evaluate(&inference, &test, &test_ws, t, &vocab, &marg, &rt.plain);
+  println!("\nvalidation (best checkpoint, {best_val:.4} bits/event):");
+  val_r.print();
+  println!("\ntest:");
+  test_r.print();
+  drop((train, val, test)); // the probes tokenise their own (cached) views
+
+  // frozen-representation probes on the grid samples, same split and controls as the others
+  let view = eval_view(ds, split, cfg.eval_episodes, false, cfg.seed)?;
+  let prep = prepare(ds, split, &view.split, false, cfg.flat_frac)?;
+  let suite = event_suite(
+    ds,
+    &view,
+    &prep,
+    &ecfg,
+    &inference,
+    &cfg.holdout,
+    cfg.seed,
+    &rt.plain,
+  )?;
+  probe::print_suite(&suite);
+
+  best_net.save_into(&mut BurnpackStore::from_file(out.join("model.bpk")))?;
+  fs::write(out.join("event.json"), serde_json::to_vec_pretty(&ecfg)?)?;
+  // a grid-style NetCfg so run.json is readable by compare, ledger and probe
+  let net_cfg = NetCfg {
+    features: N_FEATURES,
+    channels: cfg.channels,
+    embed: 2 * cfg.channels,
+    arch: cfg.arch.clone(),
+    window: ds.window,
+    n_moves: 1,
+  };
+  save_run(
+    out,
+    cfg,
+    ds,
+    split,
+    &view,
+    &net_cfg,
+    &prep,
+    serde_json::json!({
+      "objective": "event",
+      "precision": cfg.precision.name(),
+      "gpus": 1,
+      "event_window": t,
+      "validation_event": val_r.to_json(),
+      "test_event": test_r.to_json(),
+      "suite": suite,
+      "parameters": best_net.num_params(),
+      "train_seconds": started.elapsed().as_secs_f64(),
+    }),
+  )
+}
 
 // ------------------------------------------------------------------ vocabulary
 
@@ -104,7 +548,7 @@ impl Vocab {
   }
 
   /// Token as an input index: NONE gets its own slot, rank levels sit after the add levels.
-  fn input_index(&self, tok: &[u16; N_FIELDS], field: usize) -> i64 {
+  pub fn input_index(&self, tok: &[u16; N_FIELDS], field: usize) -> i64 {
     let t = tok[field];
     if t == NONE {
       return self.size[field] as i64;
@@ -582,17 +1026,18 @@ impl Report {
 // ------------------------------------------------------------------ episode data (in memory)
 
 /// One event as stored: the context is quantised to bytes (about 70 B per event in all).
-struct StoredEvent {
+pub(crate) struct StoredEvent {
   tok: [u16; N_FIELDS],
   lvl_n: u32,
   lvl_qty: u32,
   ctx: [u8; CTX_DIM],
 }
 
-struct EpisodeEvents {
+pub(crate) struct EpisodeEvents {
   ev: Vec<StoredEvent>,
   /// index of the first event at or after the end of the warm-up: earlier ones are context only
   first_scored: usize,
+  grid_end: Vec<u32>,
 }
 
 fn q8(x: f64, scale: f64) -> u8 {
@@ -650,7 +1095,21 @@ fn build_episode(dir: &Path, name: &str, q: &Quant) -> Result<EpisodeEvents, Str
     });
   }
   let first_scored = first_scored.unwrap_or(ev.len());
-  Ok(EpisodeEvents { ev, first_scored })
+  let period = ep.manifest.latent_period_us.max(1);
+  let steps = (ep.manifest.latent_rows as usize).min(ep.latents.len() / ep.cols());
+  let (mut grid_end, mut k) = (Vec::with_capacity(steps), 0usize);
+  for i in 0..steps {
+    let t = i as u64 * period;
+    while k < ep.events.len() && ep.events[k].t_us <= t {
+      k += 1;
+    }
+    grid_end.push(k as u32);
+  }
+  Ok(EpisodeEvents {
+    ev,
+    first_scored,
+    grid_end,
+  })
 }
 
 fn to_host(s: &StoredEvent) -> HostEvent {
@@ -746,155 +1205,6 @@ fn evaluate(
     r.add(&n, &h, m);
   }
   r
-}
-
-// ------------------------------------------------------------------ training
-
-pub fn train_event(
-  ds: &mut Dataset,
-  split: &Split,
-  cfg: &TrainCfg,
-  out: &Path,
-) -> Result<(), Box<dyn Error>> {
-  if cfg.gpus > 1 {
-    return Err("--gpus above 1 is not supported for the event objective yet".into());
-  }
-  let ds: &Dataset = ds;
-  let t = cfg.event_window;
-  let burn = (t / 8).clamp(1, 64);
-  let vocab = Vocab::from_quant(&Quant::standard());
-  let ecfg = EventCfg {
-    arch: cfg.arch.clone(),
-    d_model: cfg.channels,
-    window: t,
-    vocab: vocab.clone(),
-  };
-  ecfg.validate()?; // before the (slow) tokenisation
-  fs::create_dir_all(out)?;
-  let rt = Runtime::new(cfg.gpus, cfg.precision, cfg.seed)?; // before any tensor exists
-
-  let quant = Quant::standard();
-  let load = |ids: &[usize]| -> Result<Vec<EpisodeEvents>, String> {
-    let built: Result<Vec<EpisodeEvents>, String> = ids
-      .par_iter()
-      .map(|&i| build_episode(ds.dir(i), &ds.eps[i].name, &quant))
-      .collect();
-    // a window needs t + 1 events, and some of them after the warm-up
-    Ok(
-      built?
-        .into_iter()
-        .filter(|e| e.ev.len() > t && e.first_scored < e.ev.len())
-        .collect(),
-    )
-  };
-  let started = Instant::now();
-  let (train, val, test) = (load(&split.train)?, load(&split.val)?, load(&split.test)?);
-  if train.is_empty() || val.is_empty() || test.is_empty() {
-    return Err(
-      format!(
-        "a split has no episode with more than {t} events: lower --event-window or generate longer episodes"
-      )
-      .into(),
-    );
-  }
-  let n_events: usize = train.iter().map(|e| e.ev.len()).sum();
-  println!(
-    "tokenised {} train / {} val / {} test episodes in {:.1}s; {n_events} training events",
-    train.len(),
-    val.len(),
-    test.len(),
-    started.elapsed().as_secs_f64()
-  );
-
-  let devices = &rt.train_devices;
-  let mut net = EventNet::new(&ecfg, &devices[0]);
-  println!(
-    "event model {}: {} parameters, window {t} events, burn-in {burn}",
-    cfg.arch.name,
-    net.num_params()
-  );
-  let mut optim = adam(cfg).init();
-  let mut rng = Rng::new(cfg.seed);
-
-  // what the model must beat: the marginal of each field on the training windows
-  let mut marg = Marginal::new(&vocab);
-  let mut mrng = Rng::new(cfg.seed ^ 0xA11);
-  for _ in 0..64 {
-    let ws = sample_windows(&mut mrng, &train, cfg.batch, t, burn);
-    marg.add(&host_batch(&train, &ws, t, &vocab));
-  }
-  let val_ws = eval_windows(&val, t, burn, 256);
-  let test_ws = eval_windows(&test, t, burn, 256);
-
-  let mut best: Option<(f64, EventNet)> = None;
-  let (started, mut seen) = (Instant::now(), 0usize);
-  for step in 1..=cfg.steps {
-    let lr = lr_at(cfg, step);
-    let ws = sample_windows(&mut rng, &train, cfg.batch, t, burn);
-    seen += ws.len() * t;
-    let h = host_batch(&train, &ws, t, &vocab);
-    let loss = net.nll(&h.to_device(&devices[0])).loss();
-    if step % 50 == 0 || step == 1 {
-      let v = scalar(loss.clone());
-      check_finite(v, cfg)?;
-      println!(
-        "step {step:>5}/{}  bits/event {v:.4}  lr {lr:.2e}  {:.0} events/s",
-        cfg.steps,
-        seen as f64 / started.elapsed().as_secs_f64()
-      );
-    }
-    let scaled = if cfg.loss_scale == 1.0 {
-      loss
-    } else {
-      loss.mul_scalar(cfg.loss_scale)
-    };
-    let grads = GradientsParams::from_grads(scaled.backward(), &net);
-    if step == 1 && grads.is_empty() {
-      return Err("no gradients reached the model parameters".into());
-    }
-    net = optim.step(lr, net, grads);
-
-    if step % cfg.eval_every == 0 || step == cfg.steps {
-      let r = evaluate(&net.valid(), &val, &val_ws, t, &vocab, &marg, &rt.plain);
-      let bpe = r.bits_per_event();
-      println!(
-        "  val @ {step}: {bpe:.4} bits/event (marginal {:.4})",
-        r.marg.iter().sum::<f64>() / r.events.max(1.0)
-      );
-      if best.as_ref().map_or(true, |(b, _)| bpe < *b) {
-        best = Some((bpe, net.clone()));
-      }
-    }
-  }
-
-  let (best_val, best_net) =
-    best.ok_or("no evaluation ran: raise --steps or lower --eval-every")?;
-  let inference = best_net.valid();
-  let val_r = evaluate(&inference, &val, &val_ws, t, &vocab, &marg, &rt.plain);
-  let test_r = evaluate(&inference, &test, &test_ws, t, &vocab, &marg, &rt.plain);
-  println!("\nvalidation (best checkpoint, {best_val:.4} bits/event):");
-  val_r.print();
-  println!("\ntest:");
-  test_r.print();
-
-  best_net.save_into(&mut BurnpackStore::from_file(out.join("model.bpk")))?;
-  fs::write(out.join("event.json"), serde_json::to_vec_pretty(&ecfg)?)?;
-  fs::write(
-    out.join("metrics.json"),
-    serde_json::to_vec_pretty(&serde_json::json!({
-      "objective": "event",
-      "precision": cfg.precision.name(),
-      "validation": val_r.to_json(),
-      "test": test_r.to_json(),
-      "parameters": best_net.num_params(),
-      "train_seconds": started.elapsed().as_secs_f64(),
-    }))?,
-  )?;
-  println!(
-    "\nsaved model.bpk, event.json and metrics.json to {}",
-    out.display()
-  );
-  Ok(())
 }
 
 #[cfg(test)]
@@ -1084,6 +1394,7 @@ mod tests {
         })
         .collect(),
       first_scored: fs,
+      grid_end: vec![],
     };
     let e = mk(100, 40);
     assert_eq!(win_for(&e, 0, 0, 4).first, 40); // warm-up ends inside the window
@@ -1094,5 +1405,41 @@ mod tests {
     for w in ws.windows(2) {
       assert_eq!(w[1].o + w[1].first, w[0].o + 16 + 1);
     }
+  }
+
+  #[test]
+  fn the_event_cache_round_trips_and_rejects_other_fingerprints() {
+    let dir = std::env::temp_dir().join(format!("lob-ml-evcache-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let ev: Vec<StoredEvent> = (0..5u32)
+      .map(|i| StoredEvent {
+        tok: [i as u16, 1, 2, 3, NONE, 5, 6],
+        lvl_n: i,
+        lvl_qty: 10 * i,
+        ctx: [i as u8; CTX_DIM],
+      })
+      .collect();
+    let e = EpisodeEvents {
+      ev,
+      first_scored: 2,
+      grid_end: vec![0, 2, 5],
+    };
+    ev_store(&dir, b"fp-a", &e).unwrap();
+    let back = ev_load(&dir, b"fp-a").unwrap();
+    assert_eq!(
+      (back.first_scored, back.grid_end.clone()),
+      (2, vec![0, 2, 5])
+    );
+    assert_eq!(back.ev[3].tok, e.ev[3].tok);
+    assert_eq!(
+      (back.ev[4].lvl_n, back.ev[4].lvl_qty, back.ev[4].ctx[7]),
+      (4, 40, 4)
+    );
+    assert!(ev_load(&dir, b"fp-b").is_none()); // regenerated episode or changed quantiser
+    let p = dir.join(EV_CACHE);
+    let good = fs::read(&p).unwrap();
+    fs::write(&p, &good[..good.len() - 1]).unwrap();
+    assert!(ev_load(&dir, b"fp-a").is_none()); // truncated
+    let _ = fs::remove_dir_all(dir);
   }
 }
