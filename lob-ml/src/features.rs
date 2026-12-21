@@ -21,6 +21,8 @@
 use lob_data::{kind, side, BookReplay, Episode};
 use lob_proto::ModelKind;
 
+use crate::orders::{Change, LevelStat, OrderTracker};
+
 pub const LEVELS: usize = 10;
 /// per side and level: price offset from mid and log quantity (4 * LEVELS),
 /// then spread, top-5 imbalance, signed trade volume, trades, adds, cancels, mid change
@@ -73,6 +75,22 @@ pub const N_FEATURES: usize = ORDER_START + N_ORDER;
 pub const QUICK_CANCEL_US: u64 = 1_000_000;
 /// memory of the per-episode statistics, in grid steps (300 steps = 30 s on the 100 ms grid)
 pub const HALF_LIFE_STEPS: f64 = 300.0;
+
+/// Which parts of `build` run. `lob-ml profile` switches them on one by one to price each.
+#[derive(Clone, Copy, Debug)]
+pub struct Stages {
+  pub ofi: bool,
+  pub tracker: bool,
+  pub rows: bool,
+}
+
+impl Stages {
+  pub const ALL: Stages = Stages {
+    ofi: true,
+    tracker: true,
+    rows: true,
+  };
+}
 
 pub struct EpisodeData {
   pub name: String,
@@ -246,6 +264,12 @@ impl Ewm {
 }
 
 pub fn build(name: String, ep: &Episode) -> EpisodeData {
+  build_with(name, ep, Stages::ALL)
+}
+
+/// `build` with parts switched off, for timing. With any part off the result is incomplete:
+/// never train on it.
+pub fn build_with(name: String, ep: &Episode, st: Stages) -> EpisodeData {
   let m = &ep.manifest;
   let period = m.latent_period_us.max(1);
   let steps = (m.latent_rows as usize).min(ep.latents.len() / ep.cols());
@@ -302,13 +326,20 @@ pub fn build(name: String, ep: &Episode) -> EpisodeData {
         _ => {}
       }
       rp.apply(r);
-      oc.note(tracker.apply(r), &start);
-      // one top-of-book lookup per event: the cost of exact order-flow imbalance
-      let now = top(&mut rp);
-      ofi_step += ofi(&prev_top, &now);
-      prev_top = now;
+      if st.tracker {
+        oc.note(tracker.apply(r), &start);
+      }
+      if st.ofi {
+        // one top-of-book lookup per event: the cost of exact order-flow imbalance
+        let now = top(&mut rp);
+        ofi_step += ofi(&prev_top, &now);
+        prev_top = now;
+      }
       last_event_us = Some(r.t_us);
       next_event += 1;
+    }
+    if !st.rows {
+      continue; // timing only: skip the row construction
     }
     sv_hist.push(signed_vol);
     ofi_hist.push(ofi_step);

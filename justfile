@@ -38,6 +38,8 @@ build:
 # For the fastest CPU code (longer compile): just profile=fast gen
 # ---------------------------------------------------------------------------
 
+set positional-arguments
+
 arch := "cnn"
 data := "data"
 runs := "runs"
@@ -230,3 +232,11 @@ check-orders:
 #   just compare ic runs              one row per run, with the commit and data id
 compare sort="" mode="":
   cargo run --profile {{profile}} -p lob-ml ${LOB_ML_FLAGS:-} -- compare {{runs}} {{ if sort == "" { "" } else { "--sort " + sort } }} {{ if mode == "runs" { "--per-run" } else { "" } }}
+
+# Where does feature building spend its time? (4 episodes, best of 3)
+profile-features limit="4" repeat="3":
+  cargo run --profile {{profile}} -p lob-ml ${LOB_ML_FLAGS:-} -- profile {{data}} --limit {{limit}} --repeat {{repeat}}
+
+# The negatives ledger:  just ledger add "title" --why "reason" --runs runs/x   |   just ledger list --search mamba
+ledger *args:
+  cargo run --profile {{profile}} -p lob-ml ${LOB_ML_FLAGS:-} -- ledger "$@"

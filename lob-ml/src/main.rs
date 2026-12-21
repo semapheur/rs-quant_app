@@ -37,6 +37,7 @@ mod feature;
 mod features;
 mod gpu;
 mod ic;
+mod ledger;
 mod masked;
 mod meta;
 mod model;
@@ -44,6 +45,7 @@ mod multi_seed;
 mod orders;
 mod precision;
 mod probe;
+mod profile;
 mod rng;
 mod ssd;
 mod train;
@@ -81,6 +83,14 @@ enum Cmd {
     /// directory of ep-* episodes (as written by lob-gen)
     data: PathBuf,
   },
+  /// Check that the order-level tracker agrees with the book (should report 0 disagreements)
+  Orders {
+    /// directory of ep-* episodes
+    data: PathBuf,
+    /// only the first N episodes
+    #[arg(long, default_value_t = 8)]
+    limit: usize,
+  },
   /// Run `train` once per seed and report the mean and spread of each metric
   Seeds {
     #[arg(long, value_delimiter = ',', required = true)]
@@ -106,6 +116,82 @@ enum Cmd {
     #[arg(long)]
     objective: Option<String>,
   },
+  /// The negatives ledger: what was tried, what came of it, and why
+  Ledger {
+    /// the ledger file (commit it with the code)
+    #[arg(long, global = true, default_value = "LEDGER.jsonl")]
+    file: PathBuf,
+    #[command(subcommand)]
+    cmd: LedgerCmd,
+  },
+  /// Time the stages of feature building and the cache read (use --release)
+  Profile {
+    /// directory of ep-* episodes
+    data: PathBuf,
+    /// only the first N episodes
+    #[arg(long, default_value_t = 4)]
+    limit: usize,
+    /// repeats per stage; the best one counts
+    #[arg(long, default_value_t = 3)]
+    repeat: usize,
+  },
+}
+
+#[derive(Subcommand)]
+enum LedgerCmd {
+  /// Record an experiment; the numbers of its run folders are copied into the entry
+  Add {
+    title: String,
+    /// negative, positive or inconclusive
+    #[arg(long, default_value = "negative")]
+    verdict: String,
+    /// why it did or did not work (required: the reason is the point)
+    #[arg(long)]
+    why: String,
+    #[arg(long, value_delimiter = ',')]
+    tag: Vec<String>,
+    /// run folders, or folders that contain runs, that the verdict rests on
+    #[arg(long, num_args = 1..)]
+    runs: Vec<PathBuf>,
+  },
+  /// List entries, optionally filtered
+  List {
+    #[arg(long)]
+    verdict: Option<String>,
+    #[arg(long)]
+    tag: Option<String>,
+    /// text in the title, reason, tags or configuration names
+    #[arg(long)]
+    search: Option<String>,
+  },
+  /// Print one entry with its reason and numbers
+  Show { id: u32 },
+  /// Print the whole ledger as markdown
+  Md,
+}
+
+fn run_ledger(file: &std::path::Path, cmd: LedgerCmd) -> Result<(), Box<dyn std::error::Error>> {
+  match cmd {
+    LedgerCmd::Add {
+      title,
+      verdict,
+      why,
+      tag,
+      runs,
+    } => ledger::add(file, &title, verdict.parse()?, &why, &tag, &runs),
+    LedgerCmd::List {
+      verdict,
+      tag,
+      search,
+    } => ledger::list(
+      file,
+      verdict.map(|v| v.parse()).transpose()?,
+      tag.as_deref(),
+      search.as_deref(),
+    ),
+    LedgerCmd::Show { id } => ledger::show(file, id),
+    LedgerCmd::Md => ledger::markdown(file),
+  }
 }
 
 #[derive(Args)]
@@ -270,6 +356,12 @@ fn main() {
       sort,
       objective,
     } => compare::run(&dirs, per_run, sort.as_deref(), objective.as_deref()),
+    Cmd::Ledger { file, cmd } => run_ledger(&file, cmd),
+    Cmd::Profile {
+      data,
+      limit,
+      repeat,
+    } => profile::run(&data, limit, repeat),
   };
   if let Err(e) = result {
     eprintln!("error: {e}");
@@ -406,6 +498,7 @@ fn walk_forward_split(ds: &Dataset, a: &TrainArgs) -> Result<Split, String> {
 
 fn run_train(a: TrainArgs) -> Result<(), Box<dyn std::error::Error>> {
   check_args(&a)?;
+  meta::init(); // capture the git state and command line before the run starts
   if a.walk_forward > 0 && a.wf_fold.is_none() {
     return walk_forward::run_all(a.walk_forward, &a.out, a.init_from.as_deref());
   }
