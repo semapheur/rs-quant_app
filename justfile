@@ -223,3 +223,10 @@ clean-ml:
 # Check that the order-level tracker agrees with the book (expect 0 disagreements)
 check-orders:
   cargo run --profile {{profile}} -p lob-ml ${LOB_ML_FLAGS:-} -- orders {{data}}
+
+# Compare saved runs in one table (configurations averaged over seeds and folds).
+#   just compare                      everything under {{runs}}
+#   just compare ic                   sorted by IC (acc, ic, edge, mask, probe, latent, params, time)
+#   just compare ic runs              one row per run, with the commit and data id
+compare sort="" mode="":
+  cargo run --profile {{profile}} -p lob-ml ${LOB_ML_FLAGS:-} -- compare {{runs}} {{ if sort == "" { "" } else { "--sort " + sort } }} {{ if mode == "runs" { "--per-run" } else { "" } }}

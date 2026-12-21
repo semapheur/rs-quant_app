@@ -29,6 +29,7 @@
 mod arch;
 mod blocks;
 mod cache;
+mod compare;
 mod dataset;
 mod edge;
 mod engine;
@@ -37,6 +38,7 @@ mod features;
 mod gpu;
 mod ic;
 mod masked;
+mod meta;
 mod model;
 mod multi_seed;
 mod orders;
@@ -88,6 +90,21 @@ enum Cmd {
     /// arguments for `train` after `--`: the data dir and options (not --seed or --out)
     #[arg(last = true)]
     rest: Vec<String>,
+  },
+  /// Compare saved runs in one table (configurations averaged over seeds and folds)
+  Compare {
+    /// run folders, or folders that contain runs (searched up to 4 levels down)
+    #[arg(required = true)]
+    dirs: Vec<PathBuf>,
+    /// one row per run instead of per configuration
+    #[arg(long)]
+    per_run: bool,
+    /// sort by: acc, ic, edge, mask, probe, latent, params, time
+    #[arg(long)]
+    sort: Option<String>,
+    /// only runs of this objective: supervised or masked
+    #[arg(long)]
+    objective: Option<String>,
   },
 }
 
@@ -247,6 +264,12 @@ fn main() {
     Cmd::Probe { run, data } => train::probe_saved(&run, &data),
     Cmd::Seeds { seeds, out, rest } => multi_seed::run(&seeds, &out, &rest),
     Cmd::Orders { data, limit } => check_orders(&data, limit),
+    Cmd::Compare {
+      dirs,
+      per_run,
+      sort,
+      objective,
+    } => compare::run(&dirs, per_run, sort.as_deref(), objective.as_deref()),
   };
   if let Err(e) = result {
     eprintln!("error: {e}");

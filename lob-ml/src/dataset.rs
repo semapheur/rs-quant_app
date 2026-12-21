@@ -503,6 +503,32 @@ impl Dataset {
     out.extend(mean);
   }
 
+  /// Identity of the data behind these episodes: names, seeds, event and row counts and the
+  /// size of each event log. Unlike the cache fingerprint it ignores modification times, so
+  /// copying the data to another machine keeps the id.
+  pub fn data_id(&self, ids: &[usize]) -> io::Result<String> {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut h = crate::meta::Fnv::new();
+    for i in ids {
+      let dir = &self.dirs[i];
+      let m = lob_data::read_manifest(dir)?;
+      h.bytes(self.eps[i].name.as_bytes());
+      let events_len = fs::metadata(dir.join(lob_data::EVENTS_FILE))?.len();
+      for v in [
+        m.seed,
+        m.n_events,
+        m.latent_rows,
+        m.latent_period_us,
+        events_len,
+      ] {
+        h.u64(v);
+      }
+    }
+    Ok(h.hex())
+  }
+
   /// Walk-forward needs the episode order to be time order. Names like ep-10 sorting before
   /// ep-2 would silently shuffle the timeline, so refuse them. Names that are not ep-<number>
   /// (dates, say) are trusted to sort correctly.

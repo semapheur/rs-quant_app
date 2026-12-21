@@ -17,6 +17,7 @@ use crate::gpu::{DeviceData, EVAL_BATCH};
 use crate::ic::{self, Ic};
 use crate::model::{f32_tensor, scalar, to_vec, Encoder, MaskedNet, Net, NetCfg};
 use crate::precision::Precision;
+use crate::{cache, meta, orders};
 use crate::{probe, rng::Rng};
 use burn::{
   module::Module,
@@ -97,6 +98,9 @@ pub struct RunInfo {
   /// effective per-part cap used for evaluation (0 = none)
   #[serde(default)]
   pub eval_episodes: usize,
+  /// provenance (absent in runs saved before it existed)
+  #[serde(default)]
+  pub meta: meta::RunMeta,
 }
 
 /// Samples, normalisation and label thresholds, all fitted on the training episodes only.
@@ -232,6 +236,9 @@ pub fn save_run(
   prep: &Prep,
   metrics: serde_json::Value,
 ) -> Result<(), Box<dyn Error>> {
+  let data_id = ds
+    .data_id(&split.all())
+    .unwrap_or_else(|e| format!("unavailable: {e}"));
   let info = RunInfo {
     objective: cfg.objective.clone(),
     holdout: cfg.holdout.clone(),
@@ -249,6 +256,7 @@ pub fn save_run(
     precision: cfg.precision,
     seed: cfg.seed,
     eval_episodes: view.max,
+    meta: meta::RunMeta::collect(data_id, split.all().len()),
   };
   fs::write(out.join("run.json"), serde_json::to_vec_pretty(&info)?)?;
   fs::write(
@@ -813,6 +821,8 @@ pub fn train(
       "test": test,
       "suite": suite,
       "cost_ticks": cfg.cost_ticks,
+      "parameters": model.num_params(),
+      "train_seconds": started.elapsed().as_secs_f64(),
     }),
   )
 }
@@ -883,6 +893,31 @@ pub fn probe_saved(run_dir: &Path, data_dir: &Path) -> Result<(), Box<dyn Error>
     val: ids(&info.val)?,
     test: ids(&info.test)?,
   };
+
+  if info.meta.feature_version != 0 && info.meta.feature_version != cache::FEATURE_VERSION {
+    eprintln!(
+      "warning: this run used feature version {} but this build computes version {}: the features differ, so the probe is not comparable to the run",
+      info.meta.feature_version,
+      cache::FEATURE_VERSION
+    );
+  }
+  if info.meta.feature_version != 0
+    && info.meta.trade_resting_in_aux != orders::TRADE_RESTING_IN_AUX
+  {
+    eprintln!("warning: TRADE_RESTING_IN_AUX in orders.rs changed since this run, so its order-level features differ");
+  }
+  if !info.meta.data_id.is_empty() {
+    match ds.data_id(&split.all()) {
+      Ok(id) if id != info.meta.data_id => eprintln!(
+        "warning: the data in {} is not what the run used (data id {} now, {} then)",
+        data_dir.display(),
+        id,
+        info.meta.data_id
+      ),
+      Err(e) => eprintln!("warning: could not check the data id: {e}"),
+      Ok(_) => {}
+    }
+  }
 
   // the same bounded subset as the training run's evaluation (same seed, same cap)
   let view_split = if info.eval_episodes > 0 {
