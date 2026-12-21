@@ -31,6 +31,7 @@ mod blocks;
 mod cache;
 mod compare;
 mod dataset;
+mod detok;
 mod edge;
 mod engine;
 mod event_net;
@@ -49,6 +50,7 @@ mod precision;
 mod probe;
 mod profile;
 mod rng;
+mod rollout;
 mod ssd;
 mod tokens;
 mod train;
@@ -143,6 +145,19 @@ enum Cmd {
     data: PathBuf,
     #[arg(long, default_value_t = 8)]
     limit: usize,
+  },
+  /// Generate continuations with an event model and compare them with the real ones
+  Rollout {
+    run: PathBuf,
+    data: PathBuf,
+    #[arg(long, default_value_t = 8)]
+    prompts: usize,
+    #[arg(long, default_value_t = 1000)]
+    events: usize,
+    #[arg(long, default_value_t = 1.0)]
+    temperature: f64,
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
   },
 }
 
@@ -378,6 +393,14 @@ fn main() {
       repeat,
     } => profile::run(&data, limit, repeat),
     Cmd::Tokens { data, limit } => tokens::report(&data, limit),
+    Cmd::Rollout {
+      run,
+      data,
+      prompts,
+      events,
+      temperature,
+      seed,
+    } => rollout::run(&run, &data, prompts, events, temperature, seed),
   };
   if let Err(e) = result {
     eprintln!("error: {e}");

@@ -4,7 +4,7 @@
 
 use crate::feature::{BinBlock, FeatureBlock, SwigluBlock};
 use crate::model::f32_tensor;
-use crate::ssd::SsdBlock;
+use crate::ssd::{SsdBlock, SsdState};
 use burn::{
   module::{Module, Param},
   nn::{
@@ -29,7 +29,28 @@ pub enum Block {
   Swiglu(SwigluBlock),
 }
 
+pub enum BlockState {
+  Ssd(SsdState),
+  Stateless,
+}
+
 impl Block {
+  pub fn init_state(&self, b: usize, dev: &Device) -> BlockState {
+    match self {
+      Self::Ssd(s) => BlockState::Ssd(s.init_state(b, dev)),
+      _ => BlockState::Stateless,
+    }
+  }
+
+  /// One step on [batch, 1, d] (note: NOT the channels-first layout of `forward`).
+  pub fn step(&self, x: Tensor<3>, st: &mut BlockState) -> Tensor<3> {
+    match (self, st) {
+      (Self::Ssd(s), BlockState::Ssd(st)) => s.step(x, st),
+      (Self::Swiglu(s), _) => s.forward(x),
+      _ => unreachable!("event models only hold causal SSD and SwiGLU blocks"),
+    }
+  }
+
   pub fn forward(&self, x: Tensor<3>) -> Tensor<3> {
     match self {
       Self::Conv(b) => b.forward(x),

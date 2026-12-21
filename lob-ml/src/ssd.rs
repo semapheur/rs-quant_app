@@ -125,6 +125,186 @@ pub struct SsdMixer {
   chunk: usize,
 }
 
+/// Everything one direction needs to continue a sequence one step at a time.
+pub struct SsdState {
+  /// last k-1 inputs of the causal conv, [b, k-1, inner]
+  hist: Option<Tensor<3>>,
+  /// SSM state and the previous step's B⊗x (for the trapezoid rule), both [b, h, n, p]
+  s: Tensor<4>,
+  prev_v: Tensor<4>,
+  /// accumulated rotation angle, [b, 1, n/2]
+  angle: Option<Tensor<3>>,
+}
+
+impl SsdMixer {
+  pub fn init_state(&self, b: usize, dev: &Device) -> SsdState {
+    let (h, n, p) = (self.heads, self.state, self.inner / self.heads);
+    let k = self.conv.as_ref().map_or(1, |c| c.weight.dims()[2]);
+    SsdState {
+      hist: (k > 1).then(|| Tensor::zeros([b, k - 1, self.inner], dev)),
+      s: Tensor::zeros([b, h, n, p], dev),
+      prev_v: Tensor::zeros([b, h, n, p], dev),
+      angle: self.rope.then(|| Tensor::zeros([b, 1, n / 2], dev)),
+    }
+  }
+
+  /// u: [batch, 1, d] -> [batch, 1, d]. Mirrors `forward` exactly.
+  pub fn step(&self, u: Tensor<3>, st: &mut SsdState) -> Tensor<3> {
+    let [b, _, _] = u.dims();
+    let (di, h, n, r) = (self.inner, self.heads, self.state, self.rank);
+    let p = di / h;
+
+    let proj = self.in_proj.forward(u);
+    let mut off = 0usize;
+    let mut take = |k: usize| {
+      let s = proj.clone().narrow(2, off, k);
+      off += k;
+      s
+    };
+    let z = take(di);
+    let mut x = take(di);
+    let braw = take(n * r);
+    let craw = take(n * r);
+    let dtraw = take(h);
+    let araw = if self.data_a { Some(take(h)) } else { None };
+    let lam = if self.trap {
+      Some(sigmoid(take(h)))
+    } else {
+      None
+    };
+    let theta = if self.rope { Some(take(n / 2)) } else { None };
+
+    if let Some(conv) = &self.conv {
+      let win = match &st.hist {
+        Some(hs) => Tensor::cat(vec![hs.clone(), x.clone()], 1),
+        None => x.clone(),
+      };
+      let len = win.dims()[1];
+      if len > 1 {
+        st.hist = Some(win.clone().narrow(1, 1, len - 1));
+      }
+      let y = conv.forward(win.swap_dims(1, 2)).narrow(2, len - 1, 1);
+      x = silu(y).swap_dims(1, 2);
+    }
+
+    let prep =
+      |raw: Tensor<3>, norm: &Option<RmsNorm>, bias: &Option<Param<Tensor<2>>>| -> Tensor<4> {
+        let mut v = raw.reshape([b, 1, r, n]);
+        if let Some(nm) = norm {
+          v = nm.forward(v);
+        }
+        if let Some(bi) = bias {
+          v = v + bi.val().reshape([1, 1, r, n]);
+        }
+        v
+      };
+    let mut bm = prep(braw, &self.b_norm, &self.b_bias);
+    let mut cm = prep(craw, &self.c_norm, &self.c_bias);
+
+    let dt = softplus(dtraw + self.dt_bias.val().reshape([1, 1, h]), 1.0);
+    let a = match &araw {
+      Some(a) => softplus(a.clone(), 1.0).neg(),
+      None => self
+        .a_log
+        .as_ref()
+        .expect("a_log")
+        .val()
+        .exp()
+        .neg()
+        .reshape([1, 1, h]),
+    };
+    let la = dt.clone() * a;
+
+    if let Some(th) = theta {
+      let half = n / 2;
+      let tau = std::f32::consts::TAU;
+      let prev = st.angle.take().expect("angle");
+      let ang = prev + dt.clone().mean_dim(2) * th;
+      // only angle differences matter: wrap so f32 stays precise on long rollouts
+      let ang = ang.clone() - ang.div_scalar(tau).floor().mul_scalar(tau);
+      st.angle = Some(ang.clone());
+      let c = ang.clone().cos().reshape([b, 1, 1, half]);
+      let s = ang.sin().reshape([b, 1, 1, half]);
+      let rot = |v: Tensor<4>| {
+        let (v1, v2) = (v.clone().narrow(3, 0, half), v.narrow(3, half, half));
+        Tensor::cat(
+          vec![
+            v1.clone() * c.clone() + v2.clone() * s.clone(),
+            v2 * c.clone() - v1 * s.clone(),
+          ],
+          3,
+        )
+      };
+      bm = rot(bm);
+      cm = rot(cm);
+    }
+
+    let (gamma, beta) = match lam {
+      Some(l) => {
+        let g = l.clone() * dt.clone();
+        let be = l.neg().add_scalar(1.0) * dt * la.clone().exp();
+        (g, Some(be))
+      }
+      None => (dt, None),
+    };
+
+    // [b, 1, h, p] per-head view -> [b, h, r, p]
+    let to4 = |v: Tensor<3>, scale: &Option<Param<Tensor<3>>>| -> Tensor<4> {
+      let v = v.reshape([b, h, p, 1]);
+      let v = match scale {
+        Some(s) => v * s.val().reshape([1, h, p, r]),
+        None => v,
+      };
+      v.swap_dims(2, 3)
+    };
+    let x4 = to4(x, &self.x_scale);
+    let v = bm
+      .reshape([b, r, n])
+      .swap_dims(1, 2)
+      .reshape([b, 1, n, r])
+      .expand([b, h, n, r])
+      .matmul(x4.clone()); // [b, h, n, p]
+
+    let per_head = |t: Tensor<3>| t.reshape([b, h, 1, 1]);
+    let mut s = st.s.clone() * per_head(la.exp()) + v.clone() * per_head(gamma);
+    if let Some(be) = beta {
+      s = s + st.prev_v.clone() * per_head(be);
+    }
+    st.s = s.clone();
+    st.prev_v = v;
+
+    let y = cm.reshape([b, 1, r, n]).expand([b, h, r, n]).matmul(s); // [b, h, r, p]
+    let y = y + x4 * self.d_skip.val().reshape([1, h, 1, 1]);
+    let y = y * silu(to4(z, &self.z_scale));
+    let y = match &self.o_w {
+      Some(w) => (y * w.val().reshape([1, h, r, p])).sum_dim(2),
+      None => y,
+    };
+    let y = y.reshape([b, 1, di]);
+    let y = match &self.out_norm {
+      Some(nm) => nm.forward(y),
+      None => y,
+    };
+    self.out_proj.forward(y)
+  }
+}
+
+impl SsdBlock {
+  pub fn init_state(&self, b: usize, dev: &Device) -> SsdState {
+    assert!(
+      self.bwd.is_none(),
+      "a bidirectional block cannot run step by step"
+    );
+    self.fwd.init_state(b, dev)
+  }
+
+  /// x: [batch, 1, d]
+  pub fn step(&self, x: Tensor<3>, st: &mut SsdState) -> Tensor<3> {
+    let y = self.norm.forward(x.clone());
+    x + self.fwd.step(y, st)
+  }
+}
+
 /// [1, t, t] with 1 where step s <= t (row t, column s).
 fn lower(t: usize, dev: &Device) -> Tensor<3> {
   let v: Vec<f32> = (0..t * t)
@@ -535,6 +715,28 @@ mod tests {
           (a - b).abs() < 1e-4,
           "chunk {chunk}, element {i}: {a} vs {b}"
         );
+      }
+    }
+  }
+
+  #[test]
+  fn stepping_matches_the_parallel_scan() {
+    let dev = Device::default();
+    let (t, d) = (11usize, 8usize);
+    for o in [
+      SsdOpts::mamba2(2, 4, 2, 4, 4),
+      SsdOpts::mamba3(2, 4, 2, 2, true, true, Some(3), 4),
+      SsdOpts::mamba3(2, 4, 2, 1, false, false, None, 0),
+    ] {
+      let blk = SsdBlock::new(d, o, false, &dev);
+      let u = f32_tensor((0..t * d).map(|i| val(i, 8)).collect(), [1, t, d], &dev);
+      let want = to_vec(blk.forward(u.clone()));
+      let mut st = blk.init_state(1, &dev);
+      for i in 0..t {
+        let got = to_vec(blk.step(u.clone().narrow(1, i, 1), &mut st));
+        for (a, b) in got.iter().zip(&want[i * d..(i + 1) * d]) {
+          assert!((a - b).abs() < 1e-4, "{o:?} step {i}: {a} vs {b}");
+        }
       }
     }
   }

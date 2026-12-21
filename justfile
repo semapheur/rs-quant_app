@@ -251,3 +251,7 @@ check-tokens:
 
 train-event:
   cargo run --profile {{profile}} -p lob-ml ${LOB_ML_FLAGS:-} -- train {{data}} --objective event --arch mamba3 --out {{runs}}/event {{train_args}}
+
+# Generate from a trained event model:  just rollout event
+rollout run="event":
+  cargo run --profile {{profile}} -p lob-ml ${LOB_ML_FLAGS:-} -- rollout {{runs}}/{{run}} {{data}}

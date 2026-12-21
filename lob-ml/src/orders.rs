@@ -27,14 +27,14 @@ struct Order {
   born_us: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Level {
   qty: u64,
   /// (time the order arrived, id): the first entry is the front of the queue
   orders: BTreeSet<(u64, u32)>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct OrderTracker {
   orders: HashMap<u32, Order>,
   levels: BTreeMap<(u8, u32), Level>,
@@ -90,6 +90,11 @@ impl OrderTracker {
       }
       _ => Change::None,
     }
+  }
+
+  /// Number of populated price levels on one side.
+  pub fn n_levels(&self, s: u8) -> usize {
+    self.best_first(s).count()
   }
 
   /// Take up to `qty` off order `id`; the order disappears when nothing is left.

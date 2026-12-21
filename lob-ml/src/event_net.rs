@@ -9,7 +9,7 @@
 //! Loss: cross-entropy in bits per field, masked where a field does not apply.
 
 use crate::arch::{ArchSpec, LayerSpec};
-use crate::blocks::Block;
+use crate::blocks::{Block, BlockState};
 use crate::dataset::{Dataset, Sample, Split};
 use crate::engine::Runtime;
 use crate::feature::SwigluBlock;
@@ -20,8 +20,7 @@ use crate::rng::Rng;
 use crate::ssd::{SsdBlock, SsdOpts};
 use crate::tokens::{f, Quant, Tokenizer, NONE, N_CLASS, N_FIELDS};
 use crate::train::{
-  adam, check_applied, check_finite, eval_sets, eval_view, lr_at, prepare, save_run, EvalView,
-  Prep, TrainCfg,
+  adam, check_finite, eval_sets, eval_view, lr_at, prepare, save_run, EvalView, Prep, TrainCfg,
 };
 use crate::{
   meta::Fnv,
@@ -227,6 +226,10 @@ fn episodes_for(
       .filter(|e| e.ev.len() > t && e.first_scored < e.ev.len())
       .collect(),
   )
+}
+
+pub(crate) fn lvl_features(n: u32, qty: u64) -> [f32; 2] {
+  [(1.0 + n as f32).ln() / 3.0, (1.0 + qty as f32).ln() / 6.0]
 }
 
 // ------------------------------------------------------------------ probe bridge
@@ -772,6 +775,23 @@ impl EventEncoder {
     }
   }
 
+  pub fn init_state(&self, b: usize, dev: &Device) -> Vec<BlockState> {
+    self.blocks.iter().map(|k| k.init_state(b, dev)).collect()
+  }
+
+  /// tok [b, 1, 7], ctx [b, 1, CTX_DIM] -> [b, 1, d]
+  pub fn step(&self, tok: Tensor<3, Int>, ctx: Tensor<3>, st: &mut [BlockState]) -> Tensor<3> {
+    let [b, _, _] = tok.dims();
+    let mut x = self.ctx.forward(ctx);
+    for (fl, e) in self.emb.iter().enumerate() {
+      x = x + e.forward(tok.clone().narrow(2, fl, 1).reshape([b, 1]));
+    }
+    for (blk, s) in self.blocks.iter().zip(st) {
+      x = blk.step(x, s);
+    }
+    self.norm.forward(x)
+  }
+
   /// tok [b, t, 7] (input indices of events 0..t-1), ctx [b, t, CTX_DIM] -> states [b, t, d].
   /// Causal: state k depends on events 0..=k only.
   pub fn forward(&self, tok: Tensor<3, Int>, ctx: Tensor<3>) -> Tensor<3> {
@@ -823,28 +843,36 @@ impl EventHeads {
     }
   }
 
-  /// h [b, t, d]; `tok` [b, t, 7] input indices of the TARGET events; `lvl` [b, t, 2] their
-  /// level context. Returns the logits of each of the N_COLS columns, [b, t, classes].
+  /// Add what becomes known once field `fl - 1` is fixed, before predicting field `fl`.
+  pub(crate) fn advance(
+    &self,
+    mut c: Tensor<3>,
+    fl: usize,
+    prev: Tensor<2, Int>,
+    lvl: Option<Tensor<3>>,
+  ) -> Tensor<3> {
+    c = c + self.cond_emb[fl - 1].forward(prev);
+    if let (true, Some(l)) = (fl == f::POS, lvl) {
+      c = c + self.lvl.forward(l);
+    }
+    c
+  }
+
+  pub(crate) fn column(&self, col: usize, c: Tensor<3>) -> Tensor<3> {
+    let x = self.norms[col].forward(c);
+    self.out[col].forward(gelu(self.hid[col].forward(x)))
+  }
+
   pub fn logits(&self, h: Tensor<3>, tok: Tensor<3, Int>, lvl: Tensor<3>) -> Vec<Tensor<3>> {
     let [b, t, _] = tok.dims();
-    let mut c = h;
-    let mut conds = Vec::with_capacity(N_FIELDS);
-    for fl in 0..N_FIELDS {
-      if fl > 0 {
-        let ids = tok.clone().narrow(2, fl - 1, 1).reshape([b, t]);
-        c = c + self.cond_emb[fl - 1].forward(ids);
-      }
-      if fl == f::POS {
-        // the level is known now (added just above), so its occupancy may be used
-        c = c + self.lvl.forward(lvl.clone());
-      }
-      conds.push(c.clone());
+    let mut conds = vec![h];
+    for fl in 1..N_FIELDS {
+      let prev = tok.clone().narrow(2, fl - 1, 1).reshape([b, t]);
+      let next = self.advance(conds[fl - 1].clone(), fl, prev, Some(lvl.clone()));
+      conds.push(next);
     }
     (0..N_COLS)
-      .map(|col| {
-        let x = self.norms[col].forward(conds[COL_FIELD[col]].clone());
-        self.out[col].forward(gelu(self.hid[col].forward(x)))
-      })
+      .map(|col| self.column(col, conds[COL_FIELD[col]].clone()))
       .collect()
   }
 }
@@ -1048,7 +1076,7 @@ fn q8(x: f64, scale: f64) -> u8 {
 /// the spread has its own slot) and 10 log sizes, then the spread and the queue length at each
 /// touch. Layout: bid gaps 0..10, bid sizes 10..20, ask gaps 20..30, ask sizes 30..40,
 /// spread 40, bid queue 41, ask queue 42.
-fn snapshot(rp: &BookReplay, book: &OrderTracker) -> [u8; CTX_DIM] {
+pub(crate) fn snapshot(rp: &BookReplay, book: &OrderTracker) -> [u8; CTX_DIM] {
   let mut c = [0u8; CTX_DIM];
   let mut touch: [Option<u32>; 2] = [None, None];
   for (s, base) in [(side::BID, 0usize), (side::ASK, 20usize)] {

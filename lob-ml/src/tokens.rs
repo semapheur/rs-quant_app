@@ -112,11 +112,14 @@ pub struct Target {
   pub lvl_qty: u64,
 }
 
+#[derive(Clone)]
 pub struct Tokenizer {
-  q: Quant,
-  book: OrderTracker,
+  pub(crate) q: Quant,
+  pub(crate) book: OrderTracker,
   last_t: u64,
-  last_id: Option<u32>,
+  pub(crate) last_id: Option<u32>,
+  pub(crate) last_class: u16,
+  pub(crate) max_id: u32,
   ref_mid: f64,
 }
 
@@ -132,6 +135,8 @@ impl Tokenizer {
       last_t: 0,
       last_id: None,
       ref_mid: start_mid as f64,
+      last_class: NONE,
+      max_id: 0,
     }
   }
 
@@ -139,7 +144,7 @@ impl Tokenizer {
     &self.book
   }
 
-  fn reference(&self, s: u8) -> i64 {
+  pub(crate) fn reference(&self, s: u8) -> i64 {
     self
       .book
       .best(s)
@@ -152,7 +157,7 @@ impl Tokenizer {
     let mut tok = [NONE; N_FIELDS];
     tok[f::DT] = q.dt.bin(r.t_us.saturating_sub(self.last_t));
     let cont = self.last_id == Some(r.id);
-    let mut lvl = (0u32, 0u64);
+    let lvl: (u32, u64);
     match r.kind {
       kind::ADD => {
         if r.qty == 0 {
@@ -212,6 +217,8 @@ impl Tokenizer {
     }
     self.last_t = r.t_us;
     self.last_id = Some(r.id);
+    self.last_class = tok[f::CLASS];
+    self.max_id = self.max_id.max(r.id);
     if let (Some(b), Some(a)) = (self.book.best(side::BID), self.book.best(side::ASK)) {
       self.ref_mid = (b as f64 + a as f64) / 2.0;
     }
