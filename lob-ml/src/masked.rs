@@ -14,9 +14,9 @@
 
 use crate::dataset::{Dataset, Sample, Split};
 use crate::engine::{parallel_loss, Feed, Runtime};
-use crate::features::N_FEATURES;
+use crate::features::{is_target, N_FEATURES, ROLLING};
 use crate::gpu::{DeviceData, EVAL_BATCH};
-use crate::model::{f32_tensor, scalar, MaskedNet, NetCfg};
+use crate::model::{f32_tensor, scalar, to_vec, MaskedNet, NetCfg};
 use crate::probe;
 use crate::rng::Rng;
 use crate::train::{
@@ -52,24 +52,95 @@ pub fn make_mask(rng: &mut Rng, b: usize, t: usize, ratio: f64, span: usize) -> 
   m
 }
 
-/// Masked reconstruction error on a batch: (summed squared error on hidden entries, number of
-/// hidden entries), both as one-element tensors so training can differentiate through them.
-fn masked_error(
+/// [batch, feature, time] input mask: 1 where the model must not see the value. A rolling column
+/// is hidden at every step whose sum contains a masked step; all other columns only at the masked
+/// steps themselves.
+pub fn input_mask(step_mask: &[f32], b: usize, t: usize) -> Vec<f32> {
+  let mut m = vec![0f32; b * N_FEATURES * t];
+  for i in 0..b {
+    let hid = &step_mask[i * t..(i + 1) * t];
+    for c in 0..N_FEATURES {
+      let k = ROLLING.iter().find(|r| r.0 == c).map_or(1, |r| r.1);
+      let row = &mut m[(i * N_FEATURES + c) * t..][..t];
+      let mut last: Option<usize> = None;
+      for s in 0..t {
+        if hid[s] > 0.0 {
+          last = Some(s);
+        }
+        if last.is_some_and(|l| s - l < k) {
+          row[s] = 1.0;
+        }
+      }
+    }
+  }
+  m
+}
+
+/// Squared error of the dumbest competitor on the same masks: linear interpolation between the
+/// nearest visible steps (carry-forward at the window edges). x is [b, f, t] on the host.
+fn interp_sse(x: &[f32], mask: &[f32], b: usize, f: usize, t: usize) -> f64 {
+  let mut sse = 0f64;
+  for i in 0..b {
+    let m = &mask[i * t..(i + 1) * t];
+    let (mut prev, mut next) = (vec![None; t], vec![None; t]);
+    let mut last = None;
+    for s in 0..t {
+      if m[s] == 0.0 {
+        last = Some(s);
+      }
+      prev[s] = last;
+    }
+    let mut nxt = None;
+    for s in (0..t).rev() {
+      if m[s] == 0.0 {
+        nxt = Some(s);
+      }
+      next[s] = nxt;
+    }
+    for c in (0..f).filter(|&c| is_target(c)) {
+      let row = &x[(i * f + c) * t..(i * f + c + 1) * t];
+      for s in (0..t).filter(|&s| m[s] > 0.0) {
+        let p = match (prev[s], next[s]) {
+          (Some(a), Some(z)) => {
+            let w = (s - a) as f32 / (z - a) as f32;
+            row[a] * (1.0 - w) + row[z] * w
+          }
+          (Some(a), None) => row[a],
+          (None, Some(z)) => row[z],
+          (None, None) => 0.0,
+        };
+        sse += ((p - row[s]) as f64).powi(2);
+      }
+    }
+  }
+  sse
+}
+
+pub(crate) fn masked_error(
   model: &MaskedNet,
   x: Tensor<3>,
-  mask_host: Vec<f32>,
+  step_mask: Vec<f32>,
   device: &Device,
 ) -> (Tensor<1>, Tensor<1>) {
   let [b, f, t] = x.dims();
-  let mask = f32_tensor(mask_host, [b, 1, t], device);
-  let full = mask.clone().expand([b, f, t]);
-  let x_in = x.clone() * full.clone().neg().add_scalar(1.0); // zero the hidden steps
-  let pred = model.reconstruct(x_in, mask);
-  let num = ((pred - x).square() * full.clone()).sum();
-  (num, full.sum())
+  let hide = f32_tensor(input_mask(&step_mask, b, t), [b, f, t], device);
+  let mask = f32_tensor(step_mask, [b, 1, t], device);
+  let x_in = x.clone() * hide.neg().add_scalar(1.0);
+  let pred = model.reconstruct(x_in, mask.clone());
+  // score only masked steps of non-derived columns
+  let w = f32_tensor(
+    (0..f)
+      .map(|c| if is_target(c) { 1.0 } else { 0.0 })
+      .collect(),
+    [1, f, 1],
+    device,
+  );
+  let score = mask * w; // [b, f, t]
+  let num = ((pred - x).square() * score.clone()).sum();
+  (num, score.sum())
 }
 
-/// Masked loss over a set of samples, with fixed masks so values are comparable across calls.
+/// (model loss, linear-interpolation loss), both with fixed masks.
 fn masked_loss(
   model: &MaskedNet,
   data: &DeviceData,
@@ -77,16 +148,19 @@ fn masked_loss(
   cfg: &TrainCfg,
   window: usize,
   device: &Device,
-) -> f64 {
+) -> (f64, f64) {
   let mut rng = Rng::new(12345);
-  let (mut num, mut den) = (0f64, 0f64);
+  let (mut num, mut den, mut base) = (0f64, 0f64, 0f64);
   for chunk in samples.chunks(EVAL_BATCH) {
     let mask = make_mask(&mut rng, chunk.len(), window, cfg.mask_ratio, cfg.mask_span);
-    let (n, d) = masked_error(model, data.x(chunk, device), mask, device);
+    let x = data.x(chunk, device);
+    let [b, f, t] = x.dims();
+    base += interp_sse(&to_vec(x.clone()), &mask, b, f, t);
+    let (n, d) = masked_error(model, x, mask, device);
     num += scalar(n) as f64;
     den += scalar(d) as f64;
   }
-  num / den.max(1.0)
+  (num / den.max(1.0), base / den.max(1.0))
 }
 
 pub fn train_masked(
@@ -189,7 +263,7 @@ pub fn train_masked(
     model = optim.step(lr, model, grads);
 
     if step % cfg.eval_every == 0 || step == cfg.steps {
-      let v = masked_loss(
+      let (v, interp) = masked_loss(
         &model.valid(),
         &data_eval,
         &prep.val,
@@ -197,7 +271,7 @@ pub fn train_masked(
         ds.window,
         &rt.plain,
       );
-      println!("  val @ {step}: masked loss {v:.4} (1.0 = no better than predicting the mean)");
+      println!("  val @ {step}: masked loss {v:.4}, linear interpolation {interp:.4} (1.0 = predicting the mean)");
       if best.as_ref().map_or(true, |(a, _)| v < *a) {
         best = Some((v, model.clone()));
       }
@@ -207,10 +281,10 @@ pub fn train_masked(
   let (best_val, best_model) =
     best.ok_or("no evaluation ran: raise --steps or lower --eval-every")?;
   let inference = best_model.valid();
-  let test_loss = masked_loss(
+  let (test_loss, test_interp) = masked_loss(
     &inference, &data_eval, &prep.test, cfg, ds.window, &rt.plain,
   );
-  println!("\nbest validation masked loss {best_val:.4}; test {test_loss:.4}");
+  println!("\nbest validation masked loss {best_val:.4}; test {test_loss:.4} (interpolation {test_interp:.4})");
 
   let random = random_encoder(&net_cfg, &rt.plain, cfg.seed);
   let sets = eval_sets(&prep, &cfg.holdout);
@@ -245,6 +319,8 @@ pub fn train_masked(
       "validation_masked_loss": best_val,
       "test_masked_loss": test_loss,
       "suite": suite,
+      "test_interp_loss": test_interp,
+      "mask_scheme": "v1-no-shortcuts",
     }),
   )
 }
@@ -262,5 +338,37 @@ mod tests {
       let hidden = m[i * t..(i + 1) * t].iter().filter(|v| **v > 0.0).count();
       assert!((15..=25).contains(&hidden), "hidden {hidden}");
     }
+  }
+
+  #[test]
+  fn rolling_columns_stay_hidden_for_their_whole_span() {
+    use crate::features::{OFI10_IDX, OFI5_IDX, SPREAD_IDX};
+    let t = 20;
+    let mut m = vec![0f32; t];
+    m[8] = 1.0;
+    let hide = input_mask(&m, 1, t);
+    let hidden = |c: usize| {
+      hide[c * t..(c + 1) * t]
+        .iter()
+        .filter(|v| **v > 0.0)
+        .count()
+    };
+    assert_eq!(
+      (hidden(SPREAD_IDX), hidden(OFI5_IDX), hidden(OFI10_IDX)),
+      (1, 5, 10)
+    );
+  }
+
+  #[test]
+  fn derived_columns_are_not_targets_and_a_ramp_is_interpolated_exactly() {
+    use crate::features::{OFI5_IDX, OFI_IDX, ORDER_START, REL_START};
+    assert!(!is_target(OFI5_IDX) && !is_target(REL_START));
+    assert!(is_target(OFI_IDX) && is_target(ORDER_START));
+    let (t, f) = (10, N_FEATURES);
+    let x: Vec<f32> = (0..f * t).map(|i| (i % t) as f32).collect();
+    let mut m = vec![0f32; t];
+    m[4] = 1.0;
+    m[5] = 1.0;
+    assert!(interp_sse(&x, &m, 1, f, t) < 1e-9);
   }
 }

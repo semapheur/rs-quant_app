@@ -345,19 +345,6 @@ pub fn run(
     None => None,
   };
   let mut runs = collect(dirs);
-  for root in dirs {
-    let mut found = Vec::new();
-    find_runs(root, 4, &mut found);
-    if found.is_empty() {
-      eprintln!("no runs found under {}", root.display());
-    }
-    for p in found {
-      match load(root, &p) {
-        Ok(r) => runs.push(r),
-        Err(e) => eprintln!("skipped {}: {e}", p.display()),
-      }
-    }
-  }
   if let Some(o) = objective {
     runs.retain(|r| r.info.objective == o);
   }

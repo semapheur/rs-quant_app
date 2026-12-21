@@ -6,7 +6,7 @@
 //! gathered on the device from a short list of row indices, so the per-step host work is
 //! only choosing the indices. Nothing about the model or the results changes.
 //!
-//! Memory: total_steps * N_FEATURES(63) * bytes-per-float (about 0.9 MB per 360-second episode in f32,
+//! Memory: total_steps * N_FEATURES(75) * bytes-per-float (about 1.1 MB per 360-second episode in f32,
 //! half that in bf16 or f16). Training needs one copy on each autodiff device and evaluation
 //! another on the plain device. Only the episodes you pass to `upload` are uploaded, which is
 //! how streaming keeps device memory bounded.

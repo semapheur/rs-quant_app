@@ -72,6 +72,8 @@ pub struct TrainCfg {
   pub clip: f32,
   pub weight_decay: f32,
   pub cost_ticks: f64,
+  pub event_window: usize,
+  pub ema: f64,
 }
 
 /// Everything needed to rebuild a run: the network, the split and the normalisation.
@@ -594,11 +596,33 @@ fn load_pretrained(
   if info.train != names(ds, &split.train) {
     println!("warning: this run's training episodes differ from the pretraining run's");
   }
-  let mut src = MaskedNet::new(net, device);
-  let path = dir.join("model.bpk");
-  let r = src.load_from(&mut BurnpackStore::from_file(&path))?;
-  check_applied(&path.display().to_string(), &r)?;
-  model.enc = src.enc;
+  let enc = match info.objective.as_str() {
+    "masked" | "jepa" => {
+      let path = dir.join("model.bpk");
+      let r = if info.objective == "masked" {
+        let mut src = MaskedNet::new(net, device);
+        let r = src.load_from(&mut BurnpackStore::from_file(&path))?;
+        check_applied(&path.display().to_string(), &r)?;
+        src.enc
+      } else {
+        let mut src = crate::jepa::JepaNet::new(net, device);
+        let r = src.load_from(&mut BurnpackStore::from_file(&path))?;
+        check_applied(&path.display().to_string(), &r)?;
+        src.enc
+      };
+      r
+    }
+    o => {
+      return Err(
+        format!(
+          "--init-from needs a masked or jepa run, {} is {o}",
+          dir.display()
+        )
+        .into(),
+      )
+    }
+  };
+  model.enc = enc;
   println!("encoder initialised from {}", dir.display());
   Ok(())
 }
@@ -944,6 +968,12 @@ pub fn probe_saved(run_dir: &Path, data_dir: &Path) -> Result<(), Box<dyn Error>
   let encoder: Encoder = match info.objective.as_str() {
     "masked" => {
       let mut m = MaskedNet::new(&net, &rt.plain);
+      let r = m.load_from(&mut BurnpackStore::from_file(&store_path))?;
+      check_applied(&label, &r)?;
+      m.enc
+    }
+    "jepa" => {
+      let mut m = crate::jepa::JepaNet::new(&net, &rt.plain);
       let r = m.load_from(&mut BurnpackStore::from_file(&store_path))?;
       check_applied(&label, &r)?;
       m.enc

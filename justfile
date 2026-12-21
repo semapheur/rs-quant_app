@@ -169,13 +169,17 @@ window-sweep objective="supervised":
 # Feature ablations on the same split and seed -> {{runs}}/ablate-<group>/<objective>
 #   (no ablation, flow off, relative off, both off)
 ablate-all objective="supervised":
-  for g in "" for g in "" flow relative order flow,relative,order; do n=$(echo "${g:-none}" | tr , +); cargo run --profile {{profile}} -p lob-ml ${LOB_ML_FLAGS:-} -- train {{data}} --objective {{objective}} --window {{window}} --out {{runs}}/ablate-$n/{{objective}} {{train_common}} ${g:+--ablate $g} || exit 1; done
+  for g in "" flow relative order flow,relative,order; do n=$(echo "${g:-none}" | tr , +); cargo run --profile {{profile}} -p lob-ml ${LOB_ML_FLAGS:-} -- train {{data}} --objective {{objective}} --window {{window}} --out {{runs}}/ablate-$n/{{objective}} {{train_common}} ${g:+--ablate $g} || exit 1; done
 
 # GPU training in one recipe. Pick the backend and settings with variables, e.g.
 #   just gpu_backend=cuda precision=bf16 gpus=2 batch=1024 lr=2e-3 train-gpu
 #   just gpu_backend=wgpu pool=200 train-gpu supervised
 train-gpu objective="masked":
   cargo run --profile {{profile}} -p lob-ml --features {{gpu_backend}} -- train {{data}} --objective {{objective}} --out {{runs}}/{{objective}}-gpu {{train_args}}
+
+# Step 4c: JEPA pretraining (representation-space prediction) -> {{runs}}/jepa
+train-jepa:
+  cargo run --profile {{profile}} -p lob-ml ${LOB_ML_FLAGS:-} -- train {{data}} --objective jepa --out {{runs}}/jepa {{train_args}}
 
 # Step 5: transfer test. Never train on one simulator model, test on it.
 #   just train-holdout hawkes             (masked objective)

@@ -76,6 +76,15 @@ pub const QUICK_CANCEL_US: u64 = 1_000_000;
 /// memory of the per-episode statistics, in grid steps (300 steps = 30 s on the 100 ms grid)
 pub const HALF_LIFE_STEPS: f64 = 300.0;
 
+/// Rolling-sum columns and how many steps each one sums (the current step included).
+pub const ROLLING: [(usize, usize); 4] =
+  [(OFI5_IDX, 5), (OFI10_IDX, 10), (SV5_IDX, 5), (SV10_IDX, 10)];
+
+/// Columns the masked objectives score: everything that is not a function of other columns.
+pub fn is_target(c: usize) -> bool {
+  !ROLLING.iter().any(|&(i, _)| i == c) && !(REL_START..ORDER_START).contains(&c)
+}
+
 /// Which parts of `build` run. `lob-ml profile` switches them on one by one to price each.
 #[derive(Clone, Copy, Debug)]
 pub struct Stages {

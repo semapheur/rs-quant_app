@@ -64,7 +64,7 @@ pub fn configure(device: &mut Device, p: Precision) -> Result<(), String> {
   };
   if !device.supports_dtype(dtype) {
     return Err(format!(
-      "this device cannot compute in {}: use a GPU build (see docs/TRAINING.md, Performance and GPU) or --precision f32",
+      "this device cannot compute in {}: use a GPU build (see docs/training.md, Performance and GPU) or --precision f32",
       p.name()
     ));
   }

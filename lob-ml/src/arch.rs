@@ -474,6 +474,23 @@ impl ArchSpec {
     Ok(())
   }
 
+  /// Layers an event model may use: causal ones only.
+  pub fn validate_causal(&self) -> Result<(), String> {
+    for (i, l) in self.layers.iter().enumerate() {
+      match l {
+          LayerSpec::Mamba2 { bidirectional: false, .. }
+          | LayerSpec::Mamba3 { bidirectional: false, .. }
+          | LayerSpec::Swiglu { .. } => {}
+          other => {
+            return Err(format!(
+              "layer {i}: {other:?} is not causal; an event model allows mamba2 / mamba3 (bidirectional = false) and swiglu"
+            ))
+          }
+        }
+    }
+    Ok(())
+  }
+
   pub fn has_attention(&self) -> bool {
     self
       .layers

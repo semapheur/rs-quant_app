@@ -33,10 +33,12 @@ mod compare;
 mod dataset;
 mod edge;
 mod engine;
+mod event_net;
 mod feature;
 mod features;
 mod gpu;
 mod ic;
+mod jepa;
 mod ledger;
 mod masked;
 mod meta;
@@ -48,6 +50,7 @@ mod probe;
 mod profile;
 mod rng;
 mod ssd;
+mod tokens;
 mod train;
 mod walk_forward;
 
@@ -300,6 +303,12 @@ struct TrainArgs {
   /// Crossing the spread with market orders costs about one spread: the log prints the mean
   #[arg(long, default_value_t = 0.0)]
   cost_ticks: f64,
+  /// event objective only: events per input window
+  #[arg(long, default_value_t = 512)]
+  event_window: usize,
+  /// jepa only: starting EMA momentum of the target encoder (rises to 1 along a cosine)
+  #[arg(long, default_value_t = 0.99)]
+  ema: f64,
   /// walk-forward evaluation with this many folds: episodes in name order are treated as
   /// time, each fold trains on the past and tests on the next block (0 = random split).
   /// Every fold runs in its own process; --wf-fold runs just one
@@ -440,6 +449,13 @@ fn check_args(a: &TrainArgs) -> Result<(), String> {
   // light loading keeps only the small per-episode data resident; features come from the cache on demand
   if (a.pool_episodes > 0 || a.eval_episodes > 0) && a.no_cache {
     return Err("--no-cache cannot be combined with --pool-episodes or --eval-episodes".into());
+  }
+
+  if !["supervised", "masked", "jepa"].contains(&a.objective.as_str()) {
+    return Err(format!(
+      "unknown objective '{}': use supervised, masked or jepa",
+      a.objective
+    ));
   }
 
   let wf_opts = a.wf_test > 0
@@ -595,11 +611,14 @@ fn run_train(a: TrainArgs) -> Result<(), Box<dyn std::error::Error>> {
     clip: a.clip,
     weight_decay: a.weight_decay,
     cost_ticks: a.cost_ticks.max(0.0),
+    event_window: a.event_window.max(8),
+    ema: a.ema.clamp(0.0, 0.9999),
   };
-  if a.objective == "masked" {
-    masked::train_masked(&mut ds, &split, &cfg, &a.out)
-  } else {
-    train::train(&mut ds, &split, &cfg, &a.out)
+  match a.objective.as_str() {
+    "masked" => masked::train_masked(&mut ds, &split, &cfg, &a.out),
+    "event" => event_net::train_event(&mut ds, &split, &cfg, &a.out),
+    "jepa" => jepa::train_jepa(&mut ds, &split, &cfg, &a.out),
+    _ => train::train(&mut ds, &split, &cfg, &a.out),
   }
 }
 

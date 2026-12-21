@@ -209,7 +209,7 @@ pub fn add(
   if let Some(d) = entries.iter().find(|e| e.title.eq_ignore_ascii_case(title)) {
     return Err(
       format!(
-        "entry #{} already has this title: give a new attempt a new title (for example '{title} v2')",
+        "entry #{} already has this title: give a new attempt a new title (for example '{title} v1')",
         d.id
       )
       .into(),

@@ -161,6 +161,10 @@ impl Dataset {
     }
   }
 
+  pub fn dir(&self, i: usize) -> &Path {
+    &self.dirs[i]
+  }
+
   /// Load and featurise every `ep-*` folder (flagged episodes are skipped unless asked for).
   /// With `use_cache`, features are read from / written to `features-v1.bin` in each episode
   /// folder, so only the first run pays for replaying the event logs. With `light`, the

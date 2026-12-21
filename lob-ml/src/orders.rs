@@ -141,6 +141,72 @@ impl OrderTracker {
   }
 }
 
+/// A resting order as the tokenizer sees it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OrderView {
+  pub side: u8,
+  pub price: u32,
+  /// remaining quantity
+  pub qty: u32,
+  /// 0 = front of the queue at its level
+  pub pos: usize,
+  /// 0 = the best populated level of its side
+  pub level_rank: usize,
+}
+
+impl OrderTracker {
+  /// Populated levels of one side, best first.
+  fn best_first(&self, s: u8) -> Box<dyn Iterator<Item = (&(u8, u32), &Level)> + '_> {
+    let r = self.levels.range((s, 0)..=(s, u32::MAX));
+    if s == lob_data::side::BID {
+      Box::new(r.rev())
+    } else {
+      Box::new(r)
+    }
+  }
+
+  pub fn best(&self, s: u8) -> Option<u32> {
+    self.best_first(s).next().map(|(k, _)| k.1)
+  }
+
+  pub fn level_rank(&self, s: u8, price: u32) -> usize {
+    self.best_first(s).take_while(|(k, _)| k.1 != price).count()
+  }
+
+  pub fn price_at_rank(&self, s: u8, rank: usize) -> Option<u32> {
+    self.best_first(s).nth(rank).map(|(k, _)| k.1)
+  }
+
+  pub fn order(&self, id: u32) -> Option<OrderView> {
+    let o = self.orders.get(&id)?;
+    let l = self.levels.get(&(o.side, o.price))?;
+    let pos = l.orders.iter().position(|&(_, i)| i == id)?;
+    Some(OrderView {
+      side: o.side,
+      price: o.price,
+      qty: o.qty,
+      pos,
+      level_rank: self.level_rank(o.side, o.price),
+    })
+  }
+
+  /// The order at queue position `pos` of a level (used when generating).
+  pub fn id_at(&self, s: u8, price: u32, pos: usize) -> Option<u32> {
+    self
+      .levels
+      .get(&(s, price))?
+      .orders
+      .iter()
+      .nth(pos)
+      .map(|&(_, i)| i)
+  }
+
+  /// Fill `qty` of the resting (maker) order `id`, whichever TRADE field names it.
+  pub fn fill(&mut self, maker: u32, qty: u32) {
+    self.reduce(maker, qty, 0, false);
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;

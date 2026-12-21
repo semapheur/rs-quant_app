@@ -13,7 +13,7 @@ use lob_proto::ModelKind;
 use std::{fs, io, path::Path, time::UNIX_EPOCH};
 
 pub const FEATURE_VERSION: u32 = 1;
-pub const CACHE_FILE: &str = "features-v2.bin";
+pub const CACHE_FILE: &str = "features-v1.bin";
 const MAGIC: &[u8] = b"LOBF";
 
 pub fn fingerprint(dir: &Path, m: &Manifest) -> io::Result<Vec<u8>> {
