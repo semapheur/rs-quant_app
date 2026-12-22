@@ -46,13 +46,20 @@ impl NetCfg {
   pub fn width(&self) -> usize {
     self.arch.width(self.channels, self.features)
   }
+
+  pub fn pooled_width(&self) -> usize {
+    if self.arch.pool == Pool::MeanMax {
+      2 * self.width()
+    } else {
+      self.width()
+    }
+  }
 }
 
 #[derive(Module, Debug)]
 pub struct Encoder {
   stem: Option<Conv1d>,
   blocks: Vec<Block>,
-  proj: Linear,
   pool: usize,
   needs_pos: bool,
 }
@@ -135,7 +142,6 @@ impl Encoder {
         });
       }
     }
-    let pooled = if a.pool == Pool::MeanMax { 2 * c } else { c };
     Self {
       // one extra input channel marks which steps are hidden
       stem: (a.stem == Stem::Conv).then(|| {
@@ -144,7 +150,6 @@ impl Encoder {
           .init(device)
       }),
       blocks,
-      proj: LinearConfig::new(pooled, cfg.embed).init(device),
       pool: a.pool.code(),
       needs_pos: a.has_attention(),
     }
@@ -169,7 +174,7 @@ impl Encoder {
   }
 
   /// Representation of a fully visible window: [batch, embed].
-  pub fn embed(&self, x: Tensor<3>) -> Tensor<2> {
+  pub fn pooled(&self, x: Tensor<3>) -> Tensor<2> {
     let [b, _, t] = x.dims();
     let mask = Tensor::zeros([b, 1, t], &x.device());
     let s = self.states(x, mask);
@@ -185,7 +190,7 @@ impl Encoder {
       1 => s.mean_dim(2).reshape([b, c]),
       _ => s.narrow(2, t - 1, 1).reshape([b, c]),
     };
-    relu(self.proj.forward(pooled))
+    pooled
   }
 }
 
@@ -193,6 +198,7 @@ impl Encoder {
 /// from `Heads` only) while they warm up on a pretrained encoder.
 #[derive(Module, Debug)]
 pub struct Heads {
+  proj: Linear,
   dir: Linear,
   mv: Linear,
 }
@@ -200,13 +206,15 @@ pub struct Heads {
 impl Heads {
   pub fn new(cfg: &NetCfg, device: &Device) -> Self {
     Self {
+      proj: LinearConfig::new(cfg.pooled_width(), cfg.embed).init(device),
       dir: LinearConfig::new(cfg.embed, 3).init(device),
       mv: LinearConfig::new(cfg.embed, cfg.n_moves.max(1)).init(device),
     }
   }
 
   /// (direction logits [b, 3], move estimates [b, n_moves])
-  pub fn forward(&self, e: Tensor<2>) -> (Tensor<2>, Tensor<2>) {
+  pub fn forward(&self, pooled: Tensor<2>) -> (Tensor<2>, Tensor<2>) {
+    let e = relu(self.proj.forward(pooled));
     (self.dir.forward(e.clone()), self.mv.forward(e))
   }
 }
@@ -227,7 +235,7 @@ impl Net {
 
   /// (direction logits [b, 3], move estimates [b, n_moves])
   pub fn forward(&self, x: Tensor<3>) -> (Tensor<2>, Tensor<2>) {
-    self.heads.forward(self.enc.embed(x))
+    self.heads.forward(self.enc.pooled(x))
   }
 }
 
@@ -290,7 +298,7 @@ mod tests {
       cfg.arch.validate(cfg.width(), cfg.window).unwrap();
       let enc = Encoder::new(&cfg, &dev);
       let x = Tensor::zeros([2, N_FEATURES, 12], &dev);
-      assert_eq!(enc.embed(x).dims(), [2, 8], "{name}");
+      assert_eq!(enc.pooled(x).dims(), [2, 8], "{name}");
     }
   }
 }

@@ -443,9 +443,10 @@ fn check_orders(data: &std::path::Path, limit: usize) -> Result<(), Box<dyn std:
 /// Everything that can be checked without touching the data, so a typo fails in milliseconds
 /// instead of after the episodes have been featurised.
 fn check_args(a: &TrainArgs) -> Result<(), String> {
-  if a.objective != "supervised" && a.objective != "masked" {
+  const OBJECTIVES: [&str; 4] = ["supervised", "masked", "jepa", "event"];
+  if !OBJECTIVES.contains(&a.objective.as_str()) {
     return Err(format!(
-      "unknown objective '{}': use supervised or masked",
+      "unknown objective '{}': use one of {OBJECTIVES:?}",
       a.objective
     ));
   }

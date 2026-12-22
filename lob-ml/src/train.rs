@@ -76,6 +76,25 @@ pub struct TrainCfg {
   pub ema: f64,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Hyper {
+  pub steps: usize,
+  pub batch: usize,
+  pub lr: f64,
+  pub reg_weight: f64,
+  pub huber_delta: f64,
+  pub mask_ratio: f64,
+  pub mask_span: usize,
+  pub ema: f64,
+  pub clip: f32,
+  pub weight_decay: f32,
+  pub loss_scale: f32,
+  pub pool_episodes: usize,
+  pub pool_steps: usize,
+  pub eval_every: usize,
+  pub event_window: usize,
+}
+
 /// Everything needed to rebuild a run: the network, the split and the normalisation.
 #[derive(Serialize, Deserialize)]
 pub struct RunInfo {
@@ -103,6 +122,8 @@ pub struct RunInfo {
   /// provenance (absent in runs saved before it existed)
   #[serde(default)]
   pub meta: meta::RunMeta,
+  #[serde(default)]
+  pub hyper: Option<Hyper>,
 }
 
 /// Samples, normalisation and label thresholds, all fitted on the training episodes only.
@@ -259,6 +280,23 @@ pub fn save_run(
     seed: cfg.seed,
     eval_episodes: view.max,
     meta: meta::RunMeta::collect(data_id, split.all().len()),
+    hyper: Some(Hyper {
+      steps: cfg.steps,
+      batch: cfg.batch,
+      lr: cfg.lr,
+      reg_weight: cfg.reg_weight,
+      huber_delta: cfg.huber_delta,
+      mask_ratio: cfg.mask_ratio,
+      mask_span: cfg.mask_span,
+      ema: cfg.ema,
+      clip: cfg.clip,
+      weight_decay: cfg.weight_decay,
+      loss_scale: cfg.loss_scale,
+      pool_episodes: cfg.pool_episodes,
+      pool_steps: cfg.pool_steps,
+      eval_every: cfg.eval_every,
+      event_window: cfg.event_window,
+    }),
   };
   fs::write(out.join("run.json"), serde_json::to_vec_pretty(&info)?)?;
   fs::write(
@@ -575,16 +613,6 @@ fn load_pretrained(
   device: &Device,
 ) -> Result<(), Box<dyn Error>> {
   let info: RunInfo = serde_json::from_slice(&fs::read(dir.join("run.json"))?)?;
-  if info.objective != "masked" {
-    return Err(
-      format!(
-        "--init-from needs a masked run, {} is {}",
-        dir.display(),
-        info.objective
-      )
-      .into(),
-    );
-  }
   let shape = |n: &NetCfg| serde_json::to_string(&(n.features, n.channels, n.embed, &n.arch));
   if shape(&info.net)? != shape(net)? || info.window != ds.window {
     return Err("the pretrained run has a different architecture, width or --window".into());
@@ -808,6 +836,21 @@ pub fn train(
     cfg.cost_ticks,
   );
 
+  best_model.save_into(&mut BurnpackStore::from_file(out.join("model.bpk")))?;
+  let mut metrics = serde_json::json!({
+    "objective": "supervised",
+    "precision": cfg.precision.name(),
+    "gpus": devices.len(),
+    "init_from": cfg.init_from.as_ref().map(|p| p.display().to_string()),
+    "freeze_steps": cfg.freeze_steps,
+    "horizons": ds.horizons(),
+    "validation": val,
+    "test": test,
+    "cost_ticks": cfg.cost_ticks,
+    "parameters": model.num_params(),
+    "train_seconds": started.elapsed().as_secs_f64(),
+  });
+  save_run(out, cfg, ds, split, &view, &net_cfg, &prep, metrics.clone())?;
   let random = random_encoder(&net_cfg, &rt.plain, cfg.seed);
   let sets = eval_sets(&prep, &cfg.holdout);
   let sets_ref: Vec<(&str, &[Sample])> = sets.iter().map(|(n, s)| (n.as_str(), *s)).collect();
@@ -819,36 +862,15 @@ pub fn train(
     &view.split,
     &prep.norm,
     &prep.lab,
-    cfg.embed,
+    net_cfg.pooled_width(),
     &rt.plain,
     &sets_ref,
   );
   probe::print_suite(&suite);
 
-  best_model.save_into(&mut BurnpackStore::from_file(out.join("model.bpk")))?;
-  save_run(
-    out,
-    cfg,
-    ds,
-    split,
-    &view,
-    &net_cfg,
-    &prep,
-    serde_json::json!({
-      "objective": "supervised",
-      "precision": cfg.precision.name(),
-      "gpus": devices.len(),
-      "init_from": cfg.init_from.as_ref().map(|p| p.display().to_string()),
-      "freeze_steps": cfg.freeze_steps,
-      "horizons": ds.horizons(),
-      "validation": val,
-      "test": test,
-      "suite": suite,
-      "cost_ticks": cfg.cost_ticks,
-      "parameters": model.num_params(),
-      "train_seconds": started.elapsed().as_secs_f64(),
-    }),
-  )
+  metrics["suite"] = serde_json::to_value(&suite)?;
+  metrics["train_seconds"] = started.elapsed().as_secs_f64().into();
+  save_run(out, cfg, ds, split, &view, &net_cfg, &prep, metrics)
 }
 
 // ---------------------------------------------------------------------------
@@ -1023,7 +1045,7 @@ pub fn probe_saved(run_dir: &Path, data_dir: &Path) -> Result<(), Box<dyn Error>
     &view_split,
     &prep.norm,
     &prep.lab,
-    net.embed,
+    net.pooled_width(),
     &rt.plain,
     &sets_ref,
   );

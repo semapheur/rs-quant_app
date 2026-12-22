@@ -191,6 +191,13 @@ pub(crate) fn config(r: &Run) -> (String, String) {
     label += &format!(" c{}e{}", i.net.channels, i.net.embed);
   }
 
+  let hyper = serde_json::to_string(&i.hyper).unwrap_or_default();
+  if let Some(h) = &i.hyper {
+    let mut fp = crate::meta::Fnv::new();
+    fp.bytes(hyper.as_bytes());
+    label += &format!(" s{} lr{:e} #{}", h.steps, h.lr, &fp.hex()[..4]);
+  }
+
   let key = [
     i.objective.clone(),
     serde_json::to_string(&i.net.arch).unwrap_or_default(),
@@ -206,6 +213,7 @@ pub(crate) fn config(r: &Run) -> (String, String) {
     tuned.unwrap_or_default(),
     i.meta.feature_version.to_string(),
     i.eval_episodes.to_string(),
+    hyper,
   ]
   .join("|");
   (key, label)

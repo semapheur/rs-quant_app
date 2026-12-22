@@ -293,6 +293,21 @@ pub fn train_jepa(
     "\nfinal jepa loss: validation {val_loss:.4}, test {test_loss:.4}; state spread {spread:.4}"
   );
 
+  model.save_into(&mut BurnpackStore::from_file(out.join("model.bpk")))?;
+  let mut metrics = serde_json::json!({
+    "objective": "jepa",
+    "precision": cfg.precision.name(),
+    "gpus": 1,
+    "ema": cfg.ema,
+    "mask_scheme": "v2-no-shortcuts",
+    "validation_jepa_loss": val_loss,
+    "test_jepa_loss": test_loss,
+    "state_spread": spread,
+    "state_spread_initial": spread0,
+    "parameters": model.num_params(),
+    "train_seconds": started.elapsed().as_secs_f64(),
+  });
+  save_run(out, cfg, ds, split, &view, &net_cfg, &prep, metrics.clone())?;
   let random = random_encoder(&net_cfg, &rt.plain, cfg.seed);
   let sets = eval_sets(&prep, &cfg.holdout);
   let sets_ref: Vec<(&str, &[Sample])> = sets.iter().map(|(n, s)| (n.as_str(), *s)).collect();
@@ -304,34 +319,13 @@ pub fn train_jepa(
     &view.split,
     &prep.norm,
     &prep.lab,
-    cfg.embed,
+    net_cfg.pooled_width(),
     &rt.plain,
     &sets_ref,
   );
   probe::print_suite(&suite);
 
-  model.save_into(&mut BurnpackStore::from_file(out.join("model.bpk")))?;
-  save_run(
-    out,
-    cfg,
-    ds,
-    split,
-    &view,
-    &net_cfg,
-    &prep,
-    serde_json::json!({
-      "objective": "jepa",
-      "precision": cfg.precision.name(),
-      "gpus": 1,
-      "ema": cfg.ema,
-      "mask_scheme": "v2-no-shortcuts",
-      "validation_jepa_loss": val_loss,
-      "test_jepa_loss": test_loss,
-      "state_spread": spread,
-      "state_spread_initial": spread0,
-      "suite": suite,
-      "parameters": model.num_params(),
-      "train_seconds": started.elapsed().as_secs_f64(),
-    }),
-  )
+  metrics["suite"] = serde_json::to_value(&suite)?;
+  metrics["train_seconds"] = started.elapsed().as_secs_f64().into();
+  save_run(out, cfg, ds, split, &view, &net_cfg, &prep, metrics)
 }

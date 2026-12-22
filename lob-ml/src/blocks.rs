@@ -178,6 +178,16 @@ impl Mixer {
     let a: Vec<f32> = (0..inner)
       .flat_map(|_| (1..=d_state).map(|j| (j as f32).ln()))
       .collect();
+    // log-spaced Δ in [1e-3, 1e-1], stored as its inverse softplus
+    let dt_bias: Vec<f32> = (0..inner)
+      .map(|i| {
+        let frac = i as f32 / (inner.max(2) - 1) as f32;
+        let dt = (1e-3f32.ln() + frac * 100f32.ln()).exp();
+        dt + (-(-dt).exp_m1()).ln()
+      })
+      .collect();
+    let mut dt_proj = LinearConfig::new(dt_rank, inner).init(device);
+    dt_proj.bias = Some(Param::from_tensor(f32_tensor(dt_bias, [inner], device)));
     Self {
       in_proj: LinearConfig::new(d, 2 * inner).init(device),
       conv: Conv1dConfig::new(inner, inner, d_conv)
@@ -187,7 +197,7 @@ impl Mixer {
       x_proj: LinearConfig::new(inner, dt_rank + 2 * d_state)
         .with_bias(false)
         .init(device),
-      dt_proj: LinearConfig::new(dt_rank, inner).init(device),
+      dt_proj: dt_proj,
       a_log: Param::from_tensor(f32_tensor(a, [inner, d_state], device)),
       d_skip: Param::from_tensor(Tensor::ones([inner], device)),
       out_proj: LinearConfig::new(inner, d).with_bias(false).init(device),

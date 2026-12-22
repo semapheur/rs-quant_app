@@ -286,6 +286,19 @@ pub fn train_masked(
   );
   println!("\nbest validation masked loss {best_val:.4}; test {test_loss:.4} (interpolation {test_interp:.4})");
 
+  best_model.save_into(&mut BurnpackStore::from_file(out.join("model.bpk")))?;
+  let mut metrics = serde_json::json!({
+    "objective": "masked",
+    "precision": cfg.precision.name(),
+    "gpus": devices.len(),
+    "validation_masked_loss": best_val,
+    "test_masked_loss": test_loss,
+    "test_interp_loss": test_interp,
+    "mask_scheme": "v1-no-shortcuts",
+    "parameters": best_model.num_params(),
+    "train_seconds": started.elapsed().as_secs_f64(),
+  });
+  save_run(out, cfg, ds, split, &view, &net_cfg, &prep, metrics.clone())?;
   let random = random_encoder(&net_cfg, &rt.plain, cfg.seed);
   let sets = eval_sets(&prep, &cfg.holdout);
   let sets_ref: Vec<(&str, &[Sample])> = sets.iter().map(|(n, s)| (n.as_str(), *s)).collect();
@@ -297,32 +310,15 @@ pub fn train_masked(
     &view.split,
     &prep.norm,
     &prep.lab,
-    cfg.embed,
+    net_cfg.pooled_width(),
     &rt.plain,
     &sets_ref,
   );
   probe::print_suite(&suite);
 
-  best_model.save_into(&mut BurnpackStore::from_file(out.join("model.bpk")))?;
-  save_run(
-    out,
-    cfg,
-    ds,
-    split,
-    &view,
-    &net_cfg,
-    &prep,
-    serde_json::json!({
-      "objective": "masked",
-      "precision": cfg.precision.name(),
-      "gpus": devices.len(),
-      "validation_masked_loss": best_val,
-      "test_masked_loss": test_loss,
-      "suite": suite,
-      "test_interp_loss": test_interp,
-      "mask_scheme": "v1-no-shortcuts",
-    }),
-  )
+  metrics["suite"] = serde_json::to_value(&suite)?;
+  metrics["train_seconds"] = started.elapsed().as_secs_f64().into();
+  save_run(out, cfg, ds, split, &view, &net_cfg, &prep, metrics)
 }
 
 #[cfg(test)]

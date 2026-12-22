@@ -251,13 +251,6 @@ impl<'a> EventEmbedder<'a> {
     cfg: &'a EventCfg,
     dev: &'a Device,
   ) -> Result<Self, String> {
-    if let Some(e) = eps.iter().flatten().find(|e| e.ev.len() < cfg.window) {
-      return Err(format!(
-        "an episode has only {} events, fewer than the window of {}",
-        e.ev.len(),
-        cfg.window
-      ));
-    }
     Ok(Self {
       net,
       eps,
@@ -272,6 +265,12 @@ impl<'a> EventEmbedder<'a> {
 impl Embedder for EventEmbedder<'_> {
   fn dim(&self) -> usize {
     2 * self.d
+  }
+
+  fn covers(&self, s: Sample) -> bool {
+    self.eps[s.ep as usize]
+      .as_ref()
+      .is_some_and(|e| e.grid_end[s.t as usize] as usize >= self.t)
   }
 
   /// The T events up to the grid time of each sample: last state and mean state.
@@ -463,6 +462,30 @@ pub fn train_event(
   // frozen-representation probes on the grid samples, same split and controls as the others
   let view = eval_view(ds, split, cfg.eval_episodes, false, cfg.seed)?;
   let prep = prepare(ds, split, &view.split, false, cfg.flat_frac)?;
+
+  fs::write(out.join("event.json"), serde_json::to_vec_pretty(&ecfg)?)?;
+  let net_cfg = NetCfg {
+    features: N_FEATURES,
+    channels: cfg.channels,
+    embed: 2 * cfg.channels,
+    arch: cfg.arch.clone(),
+    window: ds.window,
+    n_moves: 1,
+  };
+  best_net.save_into(&mut BurnpackStore::from_file(out.join("model.bpk")))?;
+  let mut metrics = serde_json::json!({
+    "objective": "event",
+    "precision": cfg.precision.name(),
+    "gpus": 1,
+    "event_window": t,
+    "validation_event": val_r.to_json(),
+    "test_event": test_r.to_json(),
+    "parameters": best_net.num_params(),
+    "train_seconds": started.elapsed().as_secs_f64(),
+  });
+  // a grid-style NetCfg so run.json is readable by compare, ledger and probe
+  save_run(out, cfg, ds, split, &view, &net_cfg, &prep, metrics.clone())?;
+
   let suite = event_suite(
     ds,
     &view,
@@ -475,37 +498,9 @@ pub fn train_event(
   )?;
   probe::print_suite(&suite);
 
-  best_net.save_into(&mut BurnpackStore::from_file(out.join("model.bpk")))?;
-  fs::write(out.join("event.json"), serde_json::to_vec_pretty(&ecfg)?)?;
-  // a grid-style NetCfg so run.json is readable by compare, ledger and probe
-  let net_cfg = NetCfg {
-    features: N_FEATURES,
-    channels: cfg.channels,
-    embed: 2 * cfg.channels,
-    arch: cfg.arch.clone(),
-    window: ds.window,
-    n_moves: 1,
-  };
-  save_run(
-    out,
-    cfg,
-    ds,
-    split,
-    &view,
-    &net_cfg,
-    &prep,
-    serde_json::json!({
-      "objective": "event",
-      "precision": cfg.precision.name(),
-      "gpus": 1,
-      "event_window": t,
-      "validation_event": val_r.to_json(),
-      "test_event": test_r.to_json(),
-      "suite": suite,
-      "parameters": best_net.num_params(),
-      "train_seconds": started.elapsed().as_secs_f64(),
-    }),
-  )
+  metrics["suite"] = serde_json::to_value(&suite)?;
+  metrics["train_seconds"] = started.elapsed().as_secs_f64().into();
+  save_run(out, cfg, ds, split, &view, &net_cfg, &prep, metrics)
 }
 
 // ------------------------------------------------------------------ vocabulary

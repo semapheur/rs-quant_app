@@ -206,7 +206,7 @@ pub fn embed_samples(
 ) -> Vec<f32> {
   let mut out = Vec::with_capacity(samples.len() * 64);
   for chunk in samples.chunks(EVAL_BATCH) {
-    out.extend(to_vec(enc.embed(data.x(chunk, device))));
+    out.extend(to_vec(enc.pooled(data.x(chunk, device))));
   }
   out
 }
@@ -215,6 +215,9 @@ pub fn embed_samples(
 pub trait Embedder {
   fn dim(&self) -> usize;
   fn embed(&self, ds: &Dataset, samples: &[Sample]) -> Vec<f32>;
+  fn covers(&self, _s: Sample) -> bool {
+    true
+  }
 }
 
 /// The grid encoders (supervised, masked, jepa): windows gathered from device-resident rows.
@@ -264,6 +267,11 @@ impl Feats<'_> {
     }
     y
   }
+
+  fn keep(&self, mut v: Vec<Sample>) -> Vec<Sample> {
+    v.retain(|&s| self.trained.covers(s));
+    v
+  }
 }
 
 fn latent_probes(f: &Feats, split: &Split) -> Vec<ProbeRow> {
@@ -298,8 +306,8 @@ fn latent_probes(f: &Feats, split: &Split) -> Vec<ProbeRow> {
       continue;
     };
     let k = names.len();
-    let tr = thin(f.ds.samples(&fit_eps, 3), MAX_PROBE_SAMPLES);
-    let te = thin(f.ds.samples(&eval_eps, 3), MAX_PROBE_SAMPLES);
+    let tr = thin(f.keep(f.ds.samples(&fit_eps, 3)), MAX_PROBE_SAMPLES);
+    let te = thin(f.keep(f.ds.samples(&eval_eps, 3)), MAX_PROBE_SAMPLES);
     if tr.len() < 100 || te.len() < 100 {
       continue;
     }
@@ -395,7 +403,7 @@ fn direction_probes(
   lab: &LabelSpec,
   sets: &[(&str, &[Sample])],
 ) -> Vec<DirRow> {
-  let tr = thin(f.ds.samples(&split.train, 2), MAX_DIRECTION_SAMPLES);
+  let tr = thin(f.keep(f.ds.samples(&split.train, 2)), MAX_DIRECTION_SAMPLES);
   if tr.is_empty() {
     return vec![];
   }
@@ -414,13 +422,14 @@ fn direction_probes(
 
   let mut rows = Vec::new();
   for (name, set) in sets {
+    let set = f.keep(set.to_vec());
     if set.is_empty() {
       continue;
     }
     let labels: Vec<usize> = set.iter().map(|s| lab.class(f.ds.delta(*s))).collect();
     let mut counts = [0usize; 3];
     labels.iter().for_each(|&c| counts[c] += 1);
-    let set_x: Vec<(Vec<f32>, usize)> = SOURCES.iter().map(|&s| f.get(s, set)).collect();
+    let set_x: Vec<(Vec<f32>, usize)> = SOURCES.iter().map(|&s| f.get(s, &set)).collect();
     let accs: Vec<f64> = fitted
       .iter()
       .zip(&set_x)
