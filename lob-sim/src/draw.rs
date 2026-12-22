@@ -1,12 +1,13 @@
 use lob_core::Side;
-use rand::{rngs::SmallRng, RngExt, SeedableRng};
+use rand::{RngExt, SeedableRng};
+use rand_chacha::ChaCha8Rng;
 use std::f64::consts::TAU;
 
-pub struct Draw(SmallRng);
+pub struct Draw(ChaCha8Rng);
 
 impl Draw {
   pub fn new(seed: u64) -> Self {
-    Self(SmallRng::seed_from_u64(seed))
+    Self(ChaCha8Rng::seed_from_u64(seed))
   }
 
   /// Uniform in [0, 1)

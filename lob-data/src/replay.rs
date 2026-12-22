@@ -41,14 +41,24 @@ impl BookReplay {
   /// The `n` best populated levels on one side (`side::BID` or `side::ASK`), best first.
   pub fn depth(&self, s: u8, n: usize) -> Vec<(u32, Level)> {
     if s == side::BID {
-      self.bids.iter().rev().take(n).map(|(p, l)| (*p, *l)).collect()
+      self
+        .bids
+        .iter()
+        .rev()
+        .take(n)
+        .map(|(p, l)| (*p, *l))
+        .collect()
     } else {
       self.asks.iter().take(n).map(|(p, l)| (*p, *l)).collect()
     }
   }
 
   fn add(&mut self, s: u8, price: u32, qty: u32) {
-    let lv = if s == side::BID { &mut self.bids } else { &mut self.asks };
+    let lv = if s == side::BID {
+      &mut self.bids
+    } else {
+      &mut self.asks
+    };
     let l = lv.entry(price).or_default();
     l.qty += qty as u64;
     l.orders += 1;
@@ -56,7 +66,11 @@ impl BookReplay {
 
   /// Remove `qty` from a level; `whole` = an order left the level entirely.
   fn take(&mut self, s: u8, price: u32, qty: u32, whole: bool) {
-    let lv = if s == side::BID { &mut self.bids } else { &mut self.asks };
+    let lv = if s == side::BID {
+      &mut self.bids
+    } else {
+      &mut self.asks
+    };
     let mut empty = false;
     match lv.get_mut(&price) {
       Some(l) => {
@@ -83,12 +97,19 @@ impl BookReplay {
         self.orders.insert(r.id, (r.side, r.price, r.qty));
         self.add(r.side, r.price, r.qty);
       }
-      kind::CANCEL => match self.orders.remove(&r.id) {
-        Some((s, p, q)) => {
-          if s != r.side || p != r.price || q != r.qty {
+      kind::CANCEL => match self.orders.get_mut(&r.id) {
+        Some(o) => {
+          let (s, p) = (o.0, o.1);
+          if s != r.side || p != r.price || r.qty > o.2 {
             self.errors += 1;
           }
-          self.take(s, p, q, true);
+          let removed = r.qty.min(o.2);
+          o.2 -= removed;
+          let whole = o.2 == 0;
+          if whole {
+            self.orders.remove(&r.id);
+          }
+          self.take(s, p, removed, whole);
         }
         None => self.errors += 1,
       },
@@ -119,7 +140,16 @@ mod tests {
   use super::*;
 
   fn rec(kind: u8, id: u32, aux: u32, side: u8, price: u32, qty: u32) -> Rec {
-    Rec { t_us: 0, id, aux, price, qty, kind, side, _pad: [0; 6] }
+    Rec {
+      t_us: 0,
+      id,
+      aux,
+      price,
+      qty,
+      kind,
+      side,
+      _pad: [0; 6],
+    }
   }
 
   #[test]

@@ -116,6 +116,16 @@ impl Model for Agents {
     self.p = P::from_cfg(cfg);
   }
 
+  fn latents(&self, book: &Book, out: &mut Vec<(&'static str, f64)>) {
+    out.push((
+      "mispricing",
+      self.fund - crate::mid_of(book, self.last_mid2),
+    ));
+    out.push(("trend", self.ema_fast - self.ema_slow));
+    out.push(("flow", self.flow));
+    out.push(("vol", self.vol2.sqrt()));
+  }
+
   fn step(&mut self, book: &mut Book, out: &mut Vec<Event>) -> f64 {
     let p = self.p;
     let n = book.live_orders() as f64;

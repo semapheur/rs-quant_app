@@ -88,6 +88,11 @@ impl Model for Hawkes {
     self.p = P::from_cfg(cfg);
   }
 
+  fn latents(&self, _book: &Book, out: &mut Vec<(&'static str, f64)>) {
+    out.push(("exc_buy", self.eb));
+    out.push(("exc_sell", self.es));
+  }
+
   fn step(&mut self, book: &mut Book, out: &mut Vec<Event>) -> f64 {
     let p = self.p;
     let n = book.live_orders() as f64;

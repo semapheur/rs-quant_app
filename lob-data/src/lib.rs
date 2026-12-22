@@ -233,12 +233,36 @@ pub struct Episode {
   pub latents: Vec<f64>,
 }
 
+/// Read a file that must hold exactly `rows * row_bytes` bytes.
+fn read_sized(path: &Path, rows: u64, row_bytes: usize) -> io::Result<Vec<u8>> {
+  let bytes = fs::read(path)?;
+  if rows.checked_mul(row_bytes as u64) != Some(bytes.len() as u64) {
+    return Err(io::Error::new(
+      io::ErrorKind::InvalidData,
+      format!(
+        "{}: {} bytes, expected {rows} rows of {row_bytes}",
+        path.display(),
+        bytes.len()
+      ),
+    ));
+  }
+  Ok(bytes)
+}
+
 impl Episode {
   pub fn load(dir: &Path) -> io::Result<Self> {
     let manifest = read_manifest(dir)?;
     // pod_collect_to_vec copes with the byte buffer not being 8-byte aligned
-    let events = bytemuck::pod_collect_to_vec::<u8, Rec>(&fs::read(dir.join(EVENTS_FILE))?);
-    let latents = bytemuck::pod_collect_to_vec::<u8, f64>(&fs::read(dir.join(LATENTS_FILE))?);
+    let events = bytemuck::pod_collect_to_vec::<u8, Rec>(&read_sized(
+      &dir.join(EVENTS_FILE),
+      manifest.n_events,
+      std::mem::size_of::<Rec>(),
+    )?);
+    let latents = bytemuck::pod_collect_to_vec::<u8, f64>(&read_sized(
+      &dir.join(LATENTS_FILE),
+      manifest.latent_rows,
+      (manifest.latent_names.len() + 1) * std::mem::size_of::<f64>(),
+    )?);
     Ok(Self {
       manifest,
       events,
@@ -313,6 +337,11 @@ mod tests {
       (9, 7, side::ASK, kind::TRADE)
     );
     assert_eq!(ep.latent_row(0), &[0.5, 1.0, 2.0]);
+
+    let path = dir.join(EVENTS_FILE);
+    let good = fs::read(&path).unwrap();
+    fs::write(&path, &good[..good.len() - 1]).unwrap();
+    assert!(Episode::load(&dir).is_err());
     let _ = fs::remove_dir_all(dir);
   }
 }

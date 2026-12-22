@@ -7,3 +7,4 @@ edition = "2021"
 lob-core = {path = "../lob-core"}
 lob-proto = { path = "../lob-proto" }
 rand = "0.10.5"
+rand_chacha = "0.10.1"

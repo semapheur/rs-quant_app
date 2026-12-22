@@ -110,6 +110,34 @@ fn main() {
     eprintln!("{e}");
     std::process::exit(2)
   });
+  if let Some(p) = &args.preset {
+    let known = p == "Default"
+      || kinds
+        .iter()
+        .any(|k| k.info().presets.iter().any(|x| x.name == p));
+    if !known {
+      let names: Vec<&str> = kinds
+        .iter()
+        .flat_map(|k| k.info().presets.iter().map(|x| x.name))
+        .collect();
+      eprintln!(
+        "unknown preset '{p}'; available: Default, {}",
+        names.join(", ")
+      );
+      std::process::exit(2);
+    }
+  }
+  let has_episodes = fs::read_dir(&args.out).is_ok_and(|rd| {
+    rd.filter_map(Result::ok)
+      .any(|e| e.file_name().to_string_lossy().starts_with("ep-"))
+  });
+  if has_episodes {
+    eprintln!(
+      "{} already contains episodes: delete it or choose another --out",
+      args.out.display()
+    );
+    std::process::exit(2);
+  }
   if let Some(t) = args.threads {
     rayon::ThreadPoolBuilder::new()
       .num_threads(t)

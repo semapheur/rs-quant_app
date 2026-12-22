@@ -216,10 +216,12 @@ pipeline: gen report train-supervised train-masked
 
 # Tiny end-to-end run (a few minutes) to confirm everything works, in separate folders
 smoke:
+  rm -rf data-smoke runs-smoke
   just data=data-smoke runs=runs-smoke episodes=8 duration=60 warmup=20 steps=100 gen report train-supervised train-masked
 
 # The same, but walk-forward with 2 folds (8 episodes is the smallest sensible data set for it)
 smoke-wf:
+  rm -rf data-smoke runs-smoke
   just data=data-smoke runs=runs-smoke episodes=8 duration=60 warmup=20 steps=100 wf=2 gen report train-supervised
 
 # Delete generated data and trained runs (asks first)

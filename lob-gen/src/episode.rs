@@ -121,6 +121,9 @@ pub fn run_episode(spec: &EpisodeSpec, dir: &Path) -> io::Result<Manifest> {
   let mut watch = Watch::new();
 
   while sim_t < total_s {
+    let obs = observe(&book, &mut bids, &mut asks);
+    hidden.clear();
+    model.latents(&book, &mut hidden);
     events.clear();
     sim_t += model.step(&mut book, &mut events).max(1e-9);
     let t_us = (sim_t * 1e6) as u64;
@@ -138,10 +141,8 @@ pub fn run_episode(spec: &EpisodeSpec, dir: &Path) -> io::Result<Manifest> {
     }
 
     // latent rows on a fixed grid; the state sampled is the one after this step
-    while next_row_us <= t_us {
-      let obs = observe(&book, &mut bids, &mut asks);
+    while next_row_us < t_us {
       hidden.clear();
-      model.latents(&mut hidden);
       row.clear();
       row.push(next_row_us as f64 * 1e-6);
       row.extend_from_slice(&obs);
@@ -189,7 +190,7 @@ mod tests {
   #[test]
   fn same_seed_gives_identical_files() {
     let base = std::env::temp_dir().join(format!("lob-gen-test-{}", std::process::id()));
-    for kind in [ModelKind::Stylized, ModelKind::Hawkes, ModelKind::Agents] {
+    for kind in ModelKind::ALL {
       let spec = EpisodeSpec {
         index: 0,
         seed: 7,
@@ -226,7 +227,7 @@ mod replay_tests {
   #[test]
   fn logs_replay_cleanly() {
     let base = std::env::temp_dir().join(format!("lob-gen-replay-{}", std::process::id()));
-    for mk in [ModelKind::Stylized, ModelKind::Hawkes, ModelKind::Agents] {
+    for mk in ModelKind::ALL {
       let spec = EpisodeSpec {
         index: 0,
         seed: 11,

@@ -28,7 +28,14 @@ pub trait Model: Send {
 
   /// Hidden state, for data generation: push `(name, value)` pairs, always the same
   /// names in the same order. Models with no hidden state leave this empty.
-  fn latents(&self, _out: &mut Vec<(&'static str, f64)>) {}
+  fn latents(&self, _book: &Book, _out: &mut Vec<(&'static str, f64)>) {}
+}
+
+pub(crate) fn mid_of(book: &Book, last_mid2: Price) -> f64 {
+  match (book.best_bid(), book.best_ask()) {
+    (Some(b), Some(a)) => (a + b) as f64 * 0.5,
+    _ => last_mid2 as f64 * 0.5,
+  }
 }
 
 pub fn build(seed: u64, cfg: &ModelConfig, start_mid: Price) -> Box<dyn Model> {

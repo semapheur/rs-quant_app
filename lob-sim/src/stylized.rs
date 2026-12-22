@@ -3,7 +3,8 @@
 use crate::Model;
 use lob_core::*;
 use lob_proto::ModelConfig;
-use rand::{rngs::SmallRng, RngExt, SeedableRng};
+use rand::{RngExt, SeedableRng};
+use rand_chacha::ChaCha8Rng;
 use std::f64::consts::TAU;
 
 #[derive(Clone, Copy)]
@@ -66,7 +67,7 @@ impl Params {
 }
 
 pub struct Stylized {
-  rng: SmallRng,
+  rng: ChaCha8Rng,
   next_id: u64,
   last_mid2: Price, // 2 * mid, so half-ticks survive
   last_mkt: Side,
@@ -79,7 +80,7 @@ pub struct Stylized {
 impl Stylized {
   pub fn new(seed: u64, cfg: &ModelConfig, start_mid: Price) -> Self {
     Self {
-      rng: SmallRng::seed_from_u64(seed),
+      rng: ChaCha8Rng::seed_from_u64(seed),
       next_id: 0,
       last_mid2: start_mid * 2,
       last_mkt: Side::Bid,
@@ -139,6 +140,22 @@ impl Stylized {
 impl Model for Stylized {
   fn configure(&mut self, cfg: &ModelConfig) {
     self.p = Params::from_cfg(cfg);
+  }
+
+  fn latents(&self, book: &Book, out: &mut Vec<(&'static str, f64)>) {
+    out.push(("log_vol", self.vol_x));
+    out.push((
+      "mispricing",
+      self.fund - crate::mid_of(book, self.last_mid2),
+    ));
+    out.push((
+      "last_mkt_sign",
+      if matches!(self.last_mkt, Side::Bid) {
+        1.0
+      } else {
+        -1.0
+      },
+    ));
   }
 
   fn step(&mut self, book: &mut Book, out: &mut Vec<Event>) -> f64 {
