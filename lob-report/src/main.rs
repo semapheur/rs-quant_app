@@ -6,6 +6,7 @@
 //! (or into --out). Exits with status 1 if any event log fails the replay integrity check.
 
 mod metrics;
+mod realism;
 mod reference;
 mod report;
 
@@ -33,6 +34,17 @@ struct Args {
   /// lags for the order-sign autocorrelation
   #[arg(long, default_value_t = 100)]
   flow_lags: usize,
+  #[arg(long)]
+  reference: Option<PathBuf>,
+}
+
+fn load_parents(dir: &std::path::Path) -> std::collections::HashMap<u32, u64> {
+  fs::read_to_string(dir.join("parents.csv"))
+    .unwrap_or_default()
+    .lines()
+    .filter_map(|l| l.split_once(','))
+    .filter_map(|(o, p)| Some((o.parse().ok()?, p.parse().ok()?)))
+    .collect()
 }
 
 fn main() {
@@ -69,7 +81,7 @@ fn main() {
   let results: Vec<Result<(EpisodeMetrics, u64), String>> = dirs
     .par_iter()
     .map(|d| match Episode::load(d) {
-      Ok(ep) => Ok((compute(&ep, &opts), ep.manifest.n_events)),
+      Ok(ep) => Ok((compute(&ep, &load_parents(d), &opts), ep.manifest.n_events)),
       Err(e) => Err(format!("{}: {e}", d.display())),
     })
     .collect();
@@ -94,7 +106,39 @@ fn main() {
   );
   let out = args.out.unwrap_or_else(|| args.data.join("report"));
   fs::create_dir_all(&out).expect("cannot create output directory");
-  fs::write(out.join("report.md"), report::markdown(&rep)).unwrap();
+  let real: Option<Vec<EpisodeMetrics>> = args.reference.as_ref().map(|dir| {
+    let mut dirs: Vec<PathBuf> = fs::read_dir(dir)
+      .unwrap_or_else(|e| {
+        eprintln!("cannot read {}: {e}", dir.display());
+        std::process::exit(2)
+      })
+      .filter_map(|e| e.ok().map(|e| e.path()))
+      .filter(|p| {
+        p.is_dir()
+          && p
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("ep-"))
+      })
+      .collect();
+    dirs.sort();
+    dirs
+      .par_iter()
+      .map(|d| {
+        let ep = Episode::load(d).unwrap_or_else(|e| {
+          eprintln!("{}: {e}", d.display());
+          std::process::exit(2)
+        });
+        compute(&ep, &load_parents(d), &opts)
+      })
+      .collect()
+  });
+
+  let mut md = report::markdown(&rep);
+  md.push_str(&realism::section(&eps, real.as_deref()));
+  fs::write(out.join("report.md"), md).unwrap();
+  let mut md = report::markdown(&rep);
+  md.push_str(&realism::section(&eps, real.as_deref()));
+  fs::write(out.join("report.md"), md).unwrap();
   fs::write(
     out.join("report.json"),
     serde_json::to_vec_pretty(&rep).unwrap(),

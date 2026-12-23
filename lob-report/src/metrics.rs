@@ -5,7 +5,7 @@
 use lob_data::{kind, side, BookReplay, Episode};
 use lob_proto::{aggregate, stats, Candle, TradeMsg, BASE_US};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub const BOOK_LEVELS: usize = 20;
 
@@ -27,6 +27,10 @@ pub struct EpisodeMetrics {
   /// average resting quantity at 0..BOOK_LEVELS ticks from the touch
   pub book_shape: Vec<f64>,
   pub config: BTreeMap<String, f64>,
+  #[serde(skip)]
+  pub parents: Vec<(f64, f64)>, // (size / episode volume, signed move / return std)
+  #[serde(skip)]
+  pub dists: [Vec<f64>; 4],
 }
 
 fn put(sc: &mut BTreeMap<String, f64>, k: &str, v: f64) {
@@ -96,7 +100,7 @@ impl BookAcc {
   }
 }
 
-pub fn compute(ep: &Episode, o: &Opts) -> EpisodeMetrics {
+pub fn compute(ep: &Episode, parents: &HashMap<u32, u64>, o: &Opts) -> EpisodeMetrics {
   let m = &ep.manifest;
   let warm = ep.warmup_us();
   let mut sc: BTreeMap<String, f64> = BTreeMap::new();
@@ -210,7 +214,8 @@ pub fn compute(ep: &Episode, o: &Opts) -> EpisodeMetrics {
       "flow_memory_lags",
       facf.iter().take_while(|r| **r > fband).count() as f64,
     );
-    if let Some(f) = stats::power_law_fit(&facf, fband) {
+    let run = facf.iter().take_while(|r| **r > fband).count();
+    if let Some(f) = stats::power_law_fit(&facf[..run], fband) {
       put(&mut sc, "flow_gamma", f.gamma);
       put(&mut sc, "flow_gamma_r2", f.r2);
     }
@@ -227,6 +232,9 @@ pub fn compute(ep: &Episode, o: &Opts) -> EpisodeMetrics {
   let mut rp = BookReplay::new();
   let mut acc = BookAcc::default();
   let mut crossed = 0u64;
+  let mid = |rp: &BookReplay| Some((rp.best_bid()?.0 as f64 + rp.best_ask()?.0 as f64) * 0.5);
+  // parent id -> (start time, sign, volume, mid before, mid after)
+  let mut open: BTreeMap<u64, (u64, f64, f64, f64, f64)> = BTreeMap::new();
   for r in &ep.events {
     while next < r.t_us {
       if next >= warm {
@@ -234,7 +242,22 @@ pub fn compute(ep: &Episode, o: &Opts) -> EpisodeMetrics {
       }
       next += period;
     }
+    let parent = if r.kind == kind::TRADE {
+      parents.get(&r.id).copied()
+    } else {
+      None
+    };
+    if let (Some(p), Some(m0)) = (parent, mid(&rp)) {
+      let sign = if r.side == side::BID { 1.0 } else { -1.0 };
+      open.entry(p).or_insert((r.t_us, sign, 0.0, m0, m0)).2 += r.qty as f64;
+    }
     rp.apply(r);
+
+    if let (Some(p), Some(m1)) = (parent, mid(&rp)) {
+      if let Some(x) = open.get_mut(&p) {
+        x.4 = m1;
+      }
+    }
     if r.kind == kind::ADD {
       if let (Some(b), Some(a)) = (rp.best_bid(), rp.best_ask()) {
         if b.0 >= a.0 {
@@ -243,6 +266,48 @@ pub fn compute(ep: &Episode, o: &Opts) -> EpisodeMetrics {
       }
     }
   }
+
+  let volume: f64 = trades.iter().map(|t| t.quantity as f64).sum();
+  let sigma = sc.get("ret_std").copied().unwrap_or(f64::NAN);
+  let parent_pairs: Vec<(f64, f64)> = open
+    .values()
+    .filter(|x| x.0 >= warm && sigma > 0.0)
+    .map(|x| (x.2 / volume.max(1.0), x.1 * (x.4 - x.3) / sigma))
+    .collect();
+
+  let thin = |v: Vec<f64>| -> Vec<f64> {
+    let step = (v.len() / 2000).max(1);
+    v.into_iter().step_by(step).collect()
+  };
+  let times: Vec<u64> = ep
+    .events
+    .iter()
+    .filter(|r| r.t_us >= warm)
+    .map(|r| r.t_us)
+    .collect();
+  let dists = [
+    thin(acc.spreads.clone()),
+    thin(acc.q_qty.clone()),
+    thin(trades.iter().map(|t| t.quantity as f64).collect()),
+    thin(
+      times
+        .windows(2)
+        .map(|w| ((w[1] - w[0]) as f64).ln_1p())
+        .collect(),
+    ),
+  ];
+  let types: Vec<u8> = ep
+    .events
+    .iter()
+    .filter(|r| r.t_us >= warm)
+    .map(|r| r.kind * 2 + r.side)
+    .collect();
+  put(
+    &mut sc,
+    "ordering_increment",
+    crate::realism::ordering_increment(&types),
+  );
+
   put(&mut sc, "replay_errors", rp.errors as f64);
   put(&mut sc, "crossed_adds", crossed as f64);
 
@@ -309,5 +374,7 @@ pub fn compute(ep: &Episode, o: &Opts) -> EpisodeMetrics {
       .iter()
       .map(|(k, v)| (k.clone(), *v))
       .collect(),
+    parents: parent_pairs,
+    dists,
   }
 }

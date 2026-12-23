@@ -4,7 +4,10 @@ use lob_core::{Book, Event, Price, Side};
 use lob_data::{kind, EpisodeWriter, Health, Manifest, Rec, FORMAT_VERSION};
 use lob_proto::ModelConfig;
 use lob_sim::build;
-use std::{io, path::Path};
+use std::{
+  io::{self, Write},
+  path::Path,
+};
 
 pub const MAX_PRICE: Price = 100_000;
 pub const START_MID: Price = 50_000;
@@ -103,6 +106,7 @@ impl Watch {
 
 pub fn run_episode(spec: &EpisodeSpec, dir: &Path) -> io::Result<Manifest> {
   let mut w = EpisodeWriter::create(dir)?;
+  let mut parents = std::io::BufWriter::new(std::fs::File::create(dir.join("parents.csv"))?);
   let mut book = Book::new(MAX_PRICE, ORDER_CAP);
   let mut model = build(spec.seed, &spec.config, START_MID);
 
@@ -126,6 +130,9 @@ pub fn run_episode(spec: &EpisodeSpec, dir: &Path) -> io::Result<Manifest> {
     model.latents(&book, &mut hidden);
     events.clear();
     sim_t += model.step(&mut book, &mut events).max(1e-9);
+    if let Some((order, parent)) = model.take_child() {
+      writeln!(parents, "{order},{parent}")?;
+    }
     let t_us = (sim_t * 1e6) as u64;
 
     for e in &events {
@@ -159,6 +166,7 @@ pub fn run_episode(spec: &EpisodeSpec, dir: &Path) -> io::Result<Manifest> {
       next_row_us += period_us;
     }
   }
+  parents.flush()?;
 
   let manifest = Manifest {
     format_version: FORMAT_VERSION,

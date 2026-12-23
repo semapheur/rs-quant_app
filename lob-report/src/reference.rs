@@ -72,7 +72,7 @@ pub const REFS: &[Ref] = &[
   },
   Ref {
     key: "impact_exponent",
-    label: "Price impact exponent",
+    label: "Aggregate (windowed) impact",
     lo: 0.3,
     hi: 0.7,
     note: "square-root law: about 0.5",
@@ -115,4 +115,5 @@ pub const EXTRAS: &[(&str, &str)] = &[
   ("shape_touch_vs_peak", "Book depth at touch vs its peak"),
   ("shape_peak_ticks", "Ticks from touch where depth peaks"),
   ("empty_side_frac", "Share of time a side was empty"),
+  ("ordering_increment", "Event-ordering increment"),
 ];

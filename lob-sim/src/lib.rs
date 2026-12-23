@@ -5,6 +5,7 @@
 mod agents;
 mod draw;
 mod hawkes;
+mod metaorder;
 mod queue_reactive;
 mod stylized;
 
@@ -29,6 +30,11 @@ pub trait Model: Send {
   /// Hidden state, for data generation: push `(name, value)` pairs, always the same
   /// names in the same order. Models with no hidden state leave this empty.
   fn latents(&self, _book: &Book, _out: &mut Vec<(&'static str, f64)>) {}
+
+  /// (order id, parent id) of the child order sent in the last step, if any.
+  fn take_child(&mut self) -> Option<(u64, u64)> {
+    None
+  }
 }
 
 pub(crate) fn mid_of(book: &Book, last_mid2: Price) -> f64 {

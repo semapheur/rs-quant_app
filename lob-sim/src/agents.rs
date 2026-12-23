@@ -6,7 +6,7 @@
 //! Event times come from competing rates, so state-dependent rates (value and
 //! trend traders speed up as the signal grows) are handled exactly.
 
-use crate::{draw::Draw, Model};
+use crate::{draw::Draw, metaorder::MetaOrders, Model};
 use lob_core::*;
 use lob_proto::ModelConfig;
 
@@ -69,13 +69,17 @@ pub struct Agents {
   flow: f64, // decaying signed count of market orders (+ = net buying)
   vol2: f64, // smoothed squared mid change per second
   prev_mid: f64,
+  last_child: Option<(u64, u64)>,
+  meta: MetaOrders,
 }
 
 impl Agents {
   pub fn new(seed: u64, cfg: &ModelConfig, start_mid: Price) -> Self {
     let m = start_mid as f64;
+    let mut d = Draw::new(seed);
+    let meta = MetaOrders::new(5, &mut d);
     Self {
-      d: Draw::new(seed),
+      d,
       next_id: 0,
       p: P::from_cfg(cfg),
       last_mid2: start_mid * 2,
@@ -85,6 +89,8 @@ impl Agents {
       flow: 0.0,
       vol2: 0.0,
       prev_mid: m,
+      last_child: None,
+      meta,
     }
   }
 
@@ -116,6 +122,10 @@ impl Model for Agents {
     self.p = P::from_cfg(cfg);
   }
 
+  fn take_child(&mut self) -> Option<(u64, u64)> {
+    self.last_child.take()
+  }
+
   fn latents(&self, book: &Book, out: &mut Vec<(&'static str, f64)>) {
     out.push((
       "mispricing",
@@ -124,6 +134,7 @@ impl Model for Agents {
     out.push(("trend", self.ema_fast - self.ema_slow));
     out.push(("flow", self.flow));
     out.push(("vol", self.vol2.sqrt()));
+    out.push(("meta_pressure", self.meta.pressure()));
   }
 
   fn step(&mut self, book: &mut Book, out: &mut Vec<Event>) -> f64 {
@@ -161,8 +172,9 @@ impl Model for Agents {
 
     match k {
       0 => {
-        let side = self.d.coin();
+        let (side, parent) = self.meta.next(&mut self.d);
         self.market(book, out, side);
+        self.last_child = Some((self.next_id, parent)); // (order id, parent id)
       }
       1 => {
         let side = self.d.coin();
