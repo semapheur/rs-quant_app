@@ -1,6 +1,6 @@
 # Mamba-3 (MIMO rank 2) blocks over time, then TLOB-style attention across features, on the raw features.
 name = "mamba3-tlob"
-stem = "identity"      # blocks see the 64 features + mask channel (width 64), no learned projection
+stem = "identity"      # blocks see the 75 features + mask channel (width 76), no learned projection
 pool = "mean"
 
 [[layers]]

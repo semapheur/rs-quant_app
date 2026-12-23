@@ -166,7 +166,7 @@ impl Dataset {
   }
 
   /// Load and featurise every `ep-*` folder (flagged episodes are skipped unless asked for).
-  /// With `use_cache`, features are read from / written to `features-v1.bin` in each episode
+  /// With `use_cache`, features are read from / written to `features-v2.bin` in each episode
   /// folder, so only the first run pays for replaying the event logs. With `light`, the
   /// feature matrices are dropped after their statistics are taken; fetch the ones you
   /// need with `load_feats` (this needs the cache).

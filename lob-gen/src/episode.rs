@@ -118,6 +118,7 @@ pub fn run_episode(spec: &EpisodeSpec, dir: &Path) -> io::Result<Manifest> {
 
   let total_s = spec.warmup_s + spec.duration_s;
   let warmup_us = (spec.warmup_s * 1e6) as u64;
+  let total_us = (total_s * 1e6) as u64;
   let period_us = ((1e6 / spec.latent_hz.max(1) as f64).round() as u64).max(1);
 
   let (mut sim_t, mut next_row_us) = (0.0f64, 0u64);
@@ -147,9 +148,9 @@ pub fn run_episode(spec: &EpisodeSpec, dir: &Path) -> io::Result<Manifest> {
       w.event(&r)?;
     }
 
-    // latent rows on a fixed grid; the state sampled is the one after this step
-    while next_row_us < t_us {
-      hidden.clear();
+    // latent rows on a fixed grid; a row before this step's time shows the state
+    // before the step (`obs` and `hidden` were sampled above)
+    while next_row_us < t_us.min(total_us) {
       row.clear();
       row.push(next_row_us as f64 * 1e-6);
       row.extend_from_slice(&obs);
@@ -214,6 +215,12 @@ mod tests {
       let ma = run_episode(&spec, &a).unwrap();
       run_episode(&spec, &b).unwrap();
       assert!(ma.n_events > 0, "{kind:?} produced no events");
+      if kind != ModelKind::QueueReactive {
+        assert!(
+          ma.latent_names.len() > OBS_NAMES.len(),
+          "{kind:?} recorded no hidden state"
+        );
+      }
       assert_eq!(
         std::fs::read(a.join("events.bin")).unwrap(),
         std::fs::read(b.join("events.bin")).unwrap(),

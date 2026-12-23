@@ -392,6 +392,11 @@ impl ArchSpec {
         return bad("repeat must be at least 1".into());
       }
       match l {
+        LayerSpec::Attention { ff_mult, .. } | LayerSpec::Feature { ff_mult, .. }
+          if *ff_mult == 0 =>
+        {
+          return bad("ff_mult must be at least 1".into())
+        }
         LayerSpec::Conv { kernel, .. } if *kernel == 0 => {
           return bad("kernel must be at least 1".into())
         }
@@ -402,7 +407,7 @@ impl ArchSpec {
           if window < 2 {
             return bad("feature attention needs --window of at least 2".into());
           }
-          if *heads == 0 || dim % heads != 0 {
+          if *heads == 0 || *dim == 0 || dim % heads != 0 {
             return bad(format!("heads ({heads}) must divide dim ({dim})"));
           }
         }

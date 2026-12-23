@@ -1,5 +1,5 @@
 # Custom architecture: bidirectional Mamba blocks with attention in between, mean pooling.
-# Start from a preset with:  cargo run -p lob-ml -- arch mamba > configs/mine.toml
+# Start from a preset with:  cargo run -p lob-ml -- arch mamba > config/mine.toml
 name = "hybrid-bi"
 channels = 96          # optional: overrides --channels
 embed = 64             # optional: overrides --embed

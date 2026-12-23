@@ -8,7 +8,7 @@
 //! tracker with the book and must report 0 disagreements):
 //!   ADD     `id` is a new resting order of `qty` at `price` on `side`
 //!   CANCEL  removes `qty` from resting order `id` (all of it when `qty` covers the rest)
-//!   TRADE   fills `qty` of the RESTING order named by `id` (or `aux`, see below)
+//!   TRADE   fills `qty` of the RESTING order named by `aux` (`id` is the taker)
 //!   others  ignored
 //! Order ids are assumed unique within an episode.
 
@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Which field of a TRADE record names the resting order that was hit. If `lob-ml orders`
 /// reports disagreements, flip this first.
-pub const TRADE_RESTING_IN_AUX: bool = false;
+pub const TRADE_RESTING_IN_AUX: bool = true;
 
 #[derive(Clone, Copy)]
 struct Order {
@@ -231,12 +231,8 @@ mod tests {
   }
 
   fn trade(t_us: u64, resting: u32, qty: u32) -> Rec {
-    let (id, aux) = if TRADE_RESTING_IN_AUX {
-      (99, resting)
-    } else {
-      (resting, 99)
-    };
-    rec(t_us, kind::TRADE, id, aux, side::ASK, 100, qty)
+    // taker 99, maker `resting`, as written by lob_data::Rec::from_event
+    rec(t_us, kind::TRADE, 99, resting, side::ASK, 100, qty)
   }
 
   #[test]

@@ -66,7 +66,7 @@ eval_episodes := "0"
 gpu_backend := "wgpu"
 # extra regression horizons, e.g. 50,100 (empty = only --horizon)
 aux := ""
-# feature groups to switch off: flow, relative or flow,relative (empty = none)
+# feature groups to switch off, comma-separated: flow, relative, order (empty = none)
 ablate := ""
 # override the architecture's pooling: mean_max, mean or last (empty = the architecture's own)
 pool_mode := ""
@@ -167,7 +167,7 @@ window-sweep objective="supervised":
   for w in 50 200 800; do cargo run --profile {{profile}} -p lob-ml ${LOB_ML_FLAGS:-} -- train {{data}} --objective {{objective}} --window $w --out {{runs}}/w$w/{{objective}} {{train_common}}{{opt_ablate}} || exit 1; done
 
 # Feature ablations on the same split and seed -> {{runs}}/ablate-<group>/<objective>
-#   (no ablation, flow off, relative off, both off)
+#   (no ablation, flow off, relative off, order off, all three off)
 ablate-all objective="supervised":
   for g in "" flow relative order flow,relative,order; do n=$(echo "${g:-none}" | tr , +); cargo run --profile {{profile}} -p lob-ml ${LOB_ML_FLAGS:-} -- train {{data}} --objective {{objective}} --window {{window}} --out {{runs}}/ablate-$n/{{objective}} {{train_common}} ${g:+--ablate $g} || exit 1; done
 
@@ -251,8 +251,11 @@ ledger *args:
 check-tokens:
   cargo run --profile {{profile}} -p lob-ml ${LOB_ML_FLAGS:-} -- tokens {{data}}
 
+# the event model needs a causal architecture: mamba3 unless `arch` is set
+event_arch := if arch == "cnn" { "mamba3" } else { arch }
+
 train-event:
-  cargo run --profile {{profile}} -p lob-ml ${LOB_ML_FLAGS:-} -- train {{data}} --objective event --arch mamba3 --out {{runs}}/event {{train_args}}
+  cargo run --profile {{profile}} -p lob-ml ${LOB_ML_FLAGS:-} -- train {{data}} --objective event --out {{runs}}/event {{replace(train_args, "--arch " + arch + " ", "--arch " + event_arch + " ")}}
 
 # Generate from a trained event model:  just rollout event
 rollout run="event":

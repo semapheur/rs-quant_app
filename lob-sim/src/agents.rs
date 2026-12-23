@@ -109,7 +109,7 @@ impl Agents {
   fn quote(&mut self, book: &mut Book, out: &mut Vec<Event>, side: Side, x: f64) {
     let max = book.max_price() as f64;
     let price = match side {
-      Side::Bid => x.floor().max(0.0) as Price,
+      Side::Bid => x.floor().clamp(0.0, max) as Price,
       Side::Ask => x.ceil().min(max) as Price,
     };
     let id = self.id();

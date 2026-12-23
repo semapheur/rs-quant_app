@@ -91,8 +91,11 @@ impl Model for QueueReactive {
     }
     let max = book.max_price();
     let mid = self.last_mid2 / 2;
-    let bb = book.best_bid().unwrap_or(mid.saturating_sub(1).max(1));
-    let ba = book.best_ask().unwrap_or((mid + 1).min(max));
+    let bb = book.best_bid().unwrap_or_else(|| {
+      let ask = book.best_ask().unwrap_or(mid + 1);
+      ask.min(mid).saturating_sub(1).max(1)
+    });
+    let ba = book.best_ask().unwrap_or_else(|| (mid.max(bb) + 1).min(max));
     let ls = p.limit_size.max(1) as f64; // queue sizes in units of one typical order
                                          // the K best populated levels on each side cover every populated tick within K of the touch
     book.depth(Side::Bid, K as _, &mut self.bids);

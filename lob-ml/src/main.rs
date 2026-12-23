@@ -114,10 +114,10 @@ enum Cmd {
     /// one row per run instead of per configuration
     #[arg(long)]
     per_run: bool,
-    /// sort by: acc, ic, edge, mask, probe, latent, params, time
+    /// sort by: acc, ic, edge, mask, bits, probe, latent, params, time
     #[arg(long)]
     sort: Option<String>,
-    /// only runs of this objective: supervised or masked
+    /// only runs of this objective: supervised, masked, jepa or event
     #[arg(long)]
     objective: Option<String>,
   },
@@ -227,7 +227,7 @@ struct TrainArgs {
   data: PathBuf,
   #[arg(long, default_value = "runs/baseline")]
   out: PathBuf,
-  /// supervised (direction + move labels) or masked (self-supervised, no labels)
+  /// supervised (direction + move labels), masked, jepa or event (self-supervised)
   #[arg(long, default_value = "supervised")]
   objective: String,
   /// train on all simulator models except this one and test on it:
@@ -311,7 +311,7 @@ struct TrainArgs {
   clip: f32,
   #[arg(long, default_value_t = 1e-4)]
   weight_decay: f32,
-  /// switch feature groups off for an ablation: flow, relative
+  /// switch feature groups off for an ablation: flow, relative, order
   #[arg(long, value_delimiter = ',')]
   ablate: Vec<String>,
   /// override the architecture's pooling: mean_max, mean or last
@@ -482,11 +482,8 @@ fn check_args(a: &TrainArgs) -> Result<(), String> {
     return Err("--no-cache cannot be combined with --pool-episodes or --eval-episodes".into());
   }
 
-  if !["supervised", "masked", "jepa"].contains(&a.objective.as_str()) {
-    return Err(format!(
-      "unknown objective '{}': use supervised, masked or jepa",
-      a.objective
-    ));
+  if a.objective == "event" && a.pool_episodes > 0 {
+    return Err("--pool-episodes is not supported for the event objective".into());
   }
 
   let wf_opts = a.wf_test > 0

@@ -85,7 +85,7 @@ pub fn std_density(x: &[f64], m: &Moments, range: f64, bins: usize) -> Vec<f64> 
   for v in x {
     let z = (v - m.mean) / m.std;
     if z >= -range && z < range {
-      counts[((z + range) / width) as usize] += 1;
+      counts[(((z + range) / width) as usize).min(bins - 1)] += 1; // rounding can give `bins`
     }
   }
   let n = x.len().max(1) as f64;

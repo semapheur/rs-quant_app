@@ -56,7 +56,7 @@ impl HierarchicalBitSet {
       i = w;
     }
   }
-  // Lowest set bit with index >) 1
+  // Lowest set bit with index >= i
   #[inline]
   pub fn next_set(&self, mut i: usize) -> Option<usize> {
     let mut l = 0;

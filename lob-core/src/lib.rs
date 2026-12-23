@@ -322,7 +322,13 @@ impl Book {
         return Some(id);
       }
     }
-    None
+    // sparse slab: scan from a random start so the cancel is not dropped
+    // (slightly non-uniform, but only reached after 16 misses)
+    let len = self.nodes.len();
+    let start = (rand_u64() % len as u64) as usize;
+    (0..len)
+      .map(|k| self.nodes[(start + k) % len].id)
+      .find(|&id| id != DEAD)
   }
 
   #[inline]

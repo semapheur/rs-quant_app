@@ -136,9 +136,6 @@ fn main() {
   let mut md = report::markdown(&rep);
   md.push_str(&realism::section(&eps, real.as_deref()));
   fs::write(out.join("report.md"), md).unwrap();
-  let mut md = report::markdown(&rep);
-  md.push_str(&realism::section(&eps, real.as_deref()));
-  fs::write(out.join("report.md"), md).unwrap();
   fs::write(
     out.join("report.json"),
     serde_json::to_vec_pretty(&rep).unwrap(),

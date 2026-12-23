@@ -122,6 +122,13 @@ impl ModelConfig {
     for s in self.kind.info().specs {
       out.set(s.key, self.get(s.key));
     }
+    if self.kind == ModelKind::Agents {
+      // otherwise trend followers silently turn into contrarians
+      let min_slow = 2.0 * out.get("chart_fast");
+      if out.get("chart_slow") < min_slow {
+        out.set("chart_slow", min_slow);
+      }
+    }
     if self.kind == ModelKind::Stylized {
       // 0 = feature off, otherwise a tail index above 1 (the mean must exist)
       for k in ["size_alpha", "offset_alpha"] {
