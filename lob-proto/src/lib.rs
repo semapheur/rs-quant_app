@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+pub mod ml;
 pub mod model;
 pub mod stats;
 

@@ -1,4 +1,5 @@
 mod engine;
+mod jobs;
 
 use actix_cors::Cors;
 use actix_web::{middleware::Condition, web, App, Error, HttpRequest, HttpResponse, HttpServer};
@@ -68,12 +69,15 @@ async fn main() -> std::io::Result<()> {
     ctl_tx,
     history,
   });
+  let ml = web::Data::new(jobs::Jobs::default());
   HttpServer::new(move || {
     App::new()
       .wrap(Condition::new(cfg!(debug_assertions), Cors::permissive()))
       .app_data(state.clone())
       .route("/ws", web::get().to(ws))
       .route("/candles", web::get().to(candles))
+      .app_data(ml.clone())
+      .configure(jobs::routes)
   })
   .bind(("127.0.0.1", 8081))?
   .run()

@@ -8412,6 +8412,8 @@ dependencies = [
  "lob-sim",
  "parking_lot 0.13.0",
  "postcard",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 
@@ -9725,8 +9727,11 @@ dependencies = [
  "dioxus_style",
  "futures",
  "gloo-net 0.8.0",
+ "gloo-timers 0.3.0",
+ "js-sys",
  "lob-proto",
  "postcard",
+ "serde",
  "wasm-bindgen",
  "web-sys",
  "wgpu 31.0.1",

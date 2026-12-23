@@ -13,6 +13,7 @@ use lob_proto::{Control, Snapshot};
 use candle_chart_control::{fetch_history, ChartCell};
 use components::candle_chart::CandleChart;
 use components::lob_control_panel::ControlPanel;
+use components::lob_ml_lab::Lab;
 
 use crate::components::stylized_facts::StylizedFacts;
 
@@ -46,6 +47,7 @@ fn main() {
 
 #[component]
 fn App() -> Element {
+  let mut tab = use_signal(|| false); // true = Models
   let mut snap = use_signal(Snapshot::default);
   let chart: ChartCell = use_context_provider(|| ChartCell::default());
 
@@ -108,13 +110,20 @@ fn App() -> Element {
 
   rsx! {
     document::Stylesheet { href: MAIN_CSS }
-    div { style: "display:grid;grid-template-columns:2fr 1fr;gap:var(--size-md);height:100%;",
-      div {
-        CandleChart {}
+    div { style: "display:flex;flex-direction:column;height:100%;",
+      div { style: "display:flex;gap:var(--size-sm);padding:var(--size-sm);",
+        button { disabled: !tab(), onclick: move |_| tab.set(false), "Simulator" }
+        button { disabled: tab(), onclick: move |_| tab.set(true), "Models" }
       }
-      div { style: "display:flex;flex-direction:column;gap:var(--size-md);height:100%;overflow-y:scroll;",
-        ControlPanel { snap }
-        StylizedFacts { snap }
+      div { style: if tab() { "display:none;" } else { "display:grid;grid-template-columns:2fr 1fr;gap:var(--size-md);flex:1;min-height:0;" },
+        div { CandleChart {} }
+        div { style: "display:flex;flex-direction:column;gap:var(--size-md);overflow-y:scroll;",
+          ControlPanel { snap }
+          StylizedFacts { snap }
+        }
+      }
+      if tab() {
+        div { style: "flex:1;min-height:0;overflow:auto;", Lab {} }
       }
     }
   }
