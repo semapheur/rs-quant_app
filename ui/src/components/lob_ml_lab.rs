@@ -1,3 +1,4 @@
+use crate::components::arch_diagram::ArchDiagram;
 use dioxus::prelude::*;
 use gloo_net::http::Request;
 use gloo_timers::future::TimeoutFuture;
@@ -218,6 +219,9 @@ pub fn Lab() -> Element {
           }
           span { "Probing uses the data folder above. Test losses compare only within one objective." }
         }
+      div { style: "grid-column:1/-1;",
+        ArchDiagram { arch: arch(), objective: objective(), window: window().parse().unwrap_or(50) }
+      }
       }
     }
   }

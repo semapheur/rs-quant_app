@@ -410,6 +410,10 @@ impl Renderer {
   }
 
   pub fn fit_to_canvas(&mut self) {
+    let rect = self.canvas.get_bounding_client_rect();
+    if rect.width() < 1.0 || rect.height() < 1.0 {
+      return; // hidden: resized again when it is shown
+    }
     let (w, h) = device_size(&self.canvas);
     if w != self.config.width || h != self.config.height {
       self.canvas.set_width(w);

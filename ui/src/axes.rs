@@ -158,7 +158,7 @@ impl Out<'_> {
   /// Filled label in the right gutter, vertically centred on `cy`.
   fn tag_right(&mut self, s: &str, cy: f32, g: &Geo, bg: [f32; 4], fg: [f32; 4]) {
     let h = self.atlas.cell_h;
-    let cy = cy.clamp(h / 2.0, g.ch - h / 2.0);
+    let cy = cy.min(g.ch - h / 2.0).max(h / 2.0);
     let top = (cy - h / 2.0).round();
     self.rect(g.pw + g.lw, top, g.cw - g.pw - g.lw, h, bg);
     self.text(s, g.pw + g.pad, top, fg);

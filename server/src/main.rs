@@ -2,7 +2,7 @@ mod engine;
 mod jobs;
 
 use actix_cors::Cors;
-use actix_web::{middleware::Condition, web, App, Error, HttpRequest, HttpResponse, HttpServer};
+use actix_web::{web, App, Error, HttpRequest, HttpResponse, HttpServer};
 use actix_ws::Message;
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -71,8 +71,17 @@ async fn main() -> std::io::Result<()> {
   });
   let ml = web::Data::new(jobs::Jobs::default());
   HttpServer::new(move || {
+    let cors = Cors::default()
+      .allowed_origin_fn(|origin, _| {
+        matches!(
+          origin.to_str(),
+          Ok("http://127.0.0.1:8080" | "http://localhost:8080")
+        )
+      })
+      .allowed_methods(["GET", "POST"])
+      .allow_any_header();
     App::new()
-      .wrap(Condition::new(cfg!(debug_assertions), Cors::permissive()))
+      .wrap(cors)
       .app_data(state.clone())
       .route("/ws", web::get().to(ws))
       .route("/candles", web::get().to(candles))

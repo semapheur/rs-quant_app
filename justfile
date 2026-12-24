@@ -1,4 +1,7 @@
-dev-server:
+build-ml:
+  cargo build --release -p lob-ml ${LOB_ML_FLAGS:-}
+
+dev-server: build-ml
   cargo watch -x 'run --release -p server'
 
 dev-ui:
